@@ -11,7 +11,7 @@ require (
 	github.com/aws/smithy-go v1.28.7
 	github.com/johannesboyne/gofakes3 v1.2.0
 	github.com/pires/go-proxyproto v0.16.0
-	github.com/pkg/sftp v1.13.12
+	github.com/pkg/sftp v1.13.13
 	golang.org/x/crypto v0.58.0
 	golang.org/x/term v0.47.0
 )
