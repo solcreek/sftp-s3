@@ -4,7 +4,7 @@ All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may
 break configuration.
 
-## Unreleased
+## 0.2.3 — 2026-12-14
 
 - Uploads and renames set `Content-Type` for recognized file extensions.
   This lets HTTP clients render files such as HTML pages previously
