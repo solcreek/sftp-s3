@@ -450,3 +450,58 @@ func TestStoreErrorsAreReported(t *testing.T) {
 		t.Errorf("session unusable after errors: %v", err)
 	}
 }
+
+func (e *env) contentType(key string) string {
+	e.t.Helper()
+	out, err := e.s3.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &e.bucket, Key: aws.String(e.base + key)})
+	if err != nil {
+		e.t.Fatalf("HeadObject(%s): %v", key, err)
+	}
+	return aws.ToString(out.ContentType)
+}
+
+func TestUploadSetsContentTypeFromExtension(t *testing.T) {
+	e := newEnv(t)
+	c := e.sftp("alice")
+	upload(t, c, "/page.html", []byte("<p>hi</p>"))
+	upload(t, c, "/blob.unknownext", []byte("x"))
+
+	if got := e.contentType("alice/page.html"); got != "text/html; charset=utf-8" {
+		t.Fatalf("page.html Content-Type = %q, want text/html; charset=utf-8", got)
+	}
+	if got := e.contentType("alice/blob.unknownext"); got != "" && got != "binary/octet-stream" && got != "application/octet-stream" {
+		t.Fatalf("blob.unknownext Content-Type = %q, want the store's default", got)
+	}
+}
+
+func TestRenameSetsContentTypeOfTarget(t *testing.T) {
+	e := newEnv(t)
+	c := e.sftp("alice")
+	upload(t, c, "/page.html.filepart", []byte("<p>hi</p>"))
+	if err := c.Rename("/page.html.filepart", "/page.html"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if got := e.contentType("alice/page.html"); got != "text/html; charset=utf-8" {
+		t.Fatalf("renamed page.html Content-Type = %q, want text/html; charset=utf-8", got)
+	}
+
+	key := e.base + "alice/kept.bin"
+	if _, err := e.s3.PutObject(context.Background(), &s3.PutObjectInput{Bucket: &e.bucket, Key: &key,
+		Body: bytesReader([]byte("x")), Metadata: map[string]string{"owner": "alice"}, ContentDisposition: aws.String("inline")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rename("/kept.bin", "/kept.txt"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	out, err := e.s3.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &e.bucket, Key: aws.String(e.base + "alice/kept.txt")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Metadata["owner"] != "alice" || aws.ToString(out.ContentDisposition) != "inline" {
+		t.Fatalf("rename dropped metadata: %v, Content-Disposition %q", out.Metadata, aws.ToString(out.ContentDisposition))
+	}
+
+	if err := c.Rename("/missing.html", "/x.html"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Rename missing = %v, want ErrNotExist", err)
+	}
+}

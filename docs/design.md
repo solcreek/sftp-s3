@@ -30,6 +30,12 @@ touches local disk.
   WinSCP and FileZilla upload to `name.filepart` and then rename, which
   doubles the write for big files. Turning off temporary-file upload on the
   client avoids that.
+- **Content-Type** comes from the key's extension, on upload and on the
+  rename's copy, so a bucket served over HTTP (CloudFront, S3 website)
+  returns `index.html` as `text/html`. An unknown extension sets none and
+  the store's default applies. A rename that changes the type replaces the
+  object's metadata, and carries its user metadata and `Cache-Control`,
+  `Content-Disposition`, `Content-Encoding` and `Content-Language` over.
 
 ## S3-compatible stores
 
