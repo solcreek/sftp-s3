@@ -18,7 +18,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # Property tests draw fresh inputs on every run; PRs explore them, and a
+      # release repeats one fixed set so a tag never fails on new ones.
       - run: make cover
+        env:
+          PROPERTY_SEED: "1"
       - uses: sigstore/cosign-installer@v3
       - uses: anchore/sbom-action/download-syft@v0
       - uses: docker/login-action@v4
