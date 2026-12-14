@@ -179,6 +179,10 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 		// WinSCP/FileZilla upload to "x.filepart" then rename; S3 needs copy+delete.
 		// CopyObject handles objects up to 5 GB.
 		src, dst := u.key(r.Filepath), u.key(r.Target)
+		if src == dst { // the copy could succeed, and the delete below would remove the file
+			_, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
+			return mapErr(err)
+		}
 		cp := u.bucket + "/" + src
 		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: &cp}
 		if err := u.retype(ctx, in, src, dst); err != nil {
