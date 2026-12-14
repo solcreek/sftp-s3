@@ -4,6 +4,21 @@ All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may
 break configuration.
 
+## Unreleased
+
+- Renaming a file whose name holds characters such as `%`, `+`, `?` or
+  non-ASCII letters (`報告.html`) works. The copy request
+  named the source unencoded, so depending on the store such a rename
+  failed as "no such file" or with an error, and the file kept its
+  temporary name.
+- An upload whose client rewrites the start of a chunk it sent ahead of
+  the rest stores the last bytes written at each offset. Before, the
+  shorter rewrite replaced the whole chunk, and the upload succeeded
+  without the chunk's remaining bytes.
+- A ban counts as a repeat, and lasts twice as long as the last one, only
+  within `SFTP_BAN_MAX_DURATION` of the end of the last ban, as documented.
+  Failed logins in between no longer extend that.
+
 ## 0.2.3 — 2026-12-14
 
 - Uploads and renames set `Content-Type` for recognized file extensions.
