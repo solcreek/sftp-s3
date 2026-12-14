@@ -551,3 +551,20 @@ func TestRenameUnknownExtensionKeepsType(t *testing.T) {
 		t.Fatalf("lost multipart upload type: %q", got)
 	}
 }
+
+func TestRenameKeysThatNeedEncoding(t *testing.T) {
+	e := newEnv(t)
+	c := e.sftp("alice")
+	for _, name := range []string{"a b.txt", "a+b.txt", "a%20b.txt", "a?b=c&d.txt", "報告.html", "a#b.txt"} {
+		upload(t, c, "/"+name+".filepart", []byte(name))
+		if err := c.Rename("/"+name+".filepart", "/"+name); err != nil {
+			t.Fatalf("Rename(%q): %v", name, err)
+		}
+		if got, ok := e.object("alice/" + name); !ok || string(got) != name {
+			t.Fatalf("%q after rename = %q, %v", name, got, ok)
+		}
+		if _, ok := e.object("alice/" + name + ".filepart"); ok {
+			t.Fatalf("rename of %q left the source", name)
+		}
+	}
+}
