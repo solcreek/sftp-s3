@@ -203,6 +203,9 @@ func (l *limiter) fail(a net.Addr) {
 	if len(h.failures) < l.threshold {
 		return
 	}
+	if h.bans > 0 && !now.Before(h.until.Add(l.maxBan)) {
+		h.bans = 0 // the last ban is too long ago to make this a repeat
+	}
 	h.bans++
 	l.total++
 	d := l.banLength(h.bans)

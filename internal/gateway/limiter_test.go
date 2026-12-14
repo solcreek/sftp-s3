@@ -182,6 +182,21 @@ func TestLimiterRepeatBansGrowUpToTheCap(t *testing.T) {
 	if !l.allow(a) {
 		t.Fatal("an old offence still lengthened the ban")
 	}
+
+	// Failures that keep the record alive do not make a ban that long ago
+	// a repeat: a client failing just under the threshold all along is
+	// banned no longer than one failing only now.
+	l = newLimiter(2, 10*time.Minute, time.Minute, 5*time.Minute, 100, clk.now)
+	l.fail(a)
+	l.fail(a) // banned for a minute
+	clk.advance(time.Minute + 5*time.Minute - time.Second)
+	l.fail(a) // one second before the ban is forgotten
+	clk.advance(2 * time.Minute)
+	l.fail(a) // the second failure within the window: banned
+	clk.advance(time.Minute)
+	if !l.allow(a) {
+		t.Fatal("a ban that ended over maxBan ago lengthened the next one")
+	}
 }
 
 func TestLimiterBanLength(t *testing.T) {
