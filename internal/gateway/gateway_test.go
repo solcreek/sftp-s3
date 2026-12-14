@@ -515,3 +515,22 @@ func TestRenameSetsContentTypeOfTarget(t *testing.T) {
 		t.Fatalf("Rename missing = %v, want ErrNotExist", err)
 	}
 }
+
+// A self-rename must not reach the copy: retyping makes S3 accept a copy
+// onto itself, and the delete that follows would then remove the file.
+func TestRenameOntoItselfKeepsTheFile(t *testing.T) {
+	e := newEnv(t)
+	c := e.sftp("alice")
+	e.put("alice/page.html", []byte("<p>hi</p>"))
+	for _, target := range []string{"/page.html", "/x/../page.html"} {
+		if err := c.Rename("/page.html", target); err != nil {
+			t.Fatalf("Rename to %s: %v", target, err)
+		}
+		if got, ok := e.object("alice/page.html"); !ok || string(got) != "<p>hi</p>" {
+			t.Fatalf("after renaming onto %s the object is %q, %v", target, got, ok)
+		}
+	}
+	if err := c.Rename("/missing.html", "/missing.html"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("self-rename of a missing file = %v, want ErrNotExist", err)
+	}
+}
