@@ -12,9 +12,10 @@ break configuration.
   failed as "no such file" or with an error, and the file kept its
   temporary name.
 - An upload whose client rewrites the start of a chunk it sent ahead of
-  the rest stores the last bytes written at each offset. Before, the
-  shorter rewrite replaced the whole chunk, and the upload succeeded
-  without the chunk's remaining bytes.
+  the rest keeps the rest of that chunk. Before, the shorter rewrite
+  replaced the whole chunk, and the upload succeeded without the chunk's
+  remaining bytes. A rewrite starting elsewhere inside a chunk sent ahead
+  still fails the upload, as before.
 - A ban counts as a repeat, and lasts twice as long as the last one, only
   within `SFTP_BAN_MAX_DURATION` of the end of the last ban, as documented.
   Failed logins in between no longer extend that.
