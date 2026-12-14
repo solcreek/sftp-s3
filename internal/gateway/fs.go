@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"os"
 	"path"
 	"strings"
@@ -44,6 +45,10 @@ func (u *userFS) dirKey(p string) string {
 	return k
 }
 
+// contentType returns the type for key's extension, or "" to leave the
+// store's default. The image has /etc/mime.types, so Go's table is complete.
+func contentType(key string) string { return mime.TypeByExtension(path.Ext(key)) }
+
 // isRoot reports whether p names the user's root directory, which cannot be
 // written, created, removed or renamed: at the bucket root it has no key.
 func isRoot(p string) bool { return path.Clean("/"+p) == "/" }
@@ -70,7 +75,11 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	})
 	u.sess.log.Debug("upload start", "bucket", u.bucket, "key", key)
 	w := newStreamWriter(u.maxReorder, func(body io.Reader) error {
-		_, err := up.Upload(context.Background(), &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body})
+		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body}
+		if t := contentType(key); t != "" {
+			in.ContentType = &t
+		}
+		_, err := up.Upload(context.Background(), in)
 		return err
 	})
 	w.finish = func(n int64, err error) {
@@ -170,13 +179,42 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 		// CopyObject handles objects up to 5 GB.
 		src, dst := u.key(r.Filepath), u.key(r.Target)
 		cp := u.bucket + "/" + src
-		if _, err := u.client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: &cp}); err != nil {
+		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: &cp}
+		if err := u.retype(ctx, in, src, dst); err != nil {
+			return mapErr(err)
+		}
+		if _, err := u.client.CopyObject(ctx, in); err != nil {
 			return mapErr(err)
 		}
 		_, err := u.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &src})
 		return mapErr(err)
 	}
 	return sftp.ErrSSHFxOpUnsupported
+}
+
+// retype makes a rename copy give dst the Content-Type of its extension: a
+// plain copy keeps src's, which for "x.html.filepart" is not text/html.
+// Replacing it replaces all of src's metadata, so the rest is carried over.
+func (u *userFS) retype(ctx context.Context, in *s3.CopyObjectInput, src, dst string) error {
+	want := contentType(dst)
+	if want == "" {
+		return nil
+	}
+	head, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
+	if err != nil {
+		return err
+	}
+	if aws.ToString(head.ContentType) == want {
+		return nil
+	}
+	in.MetadataDirective = types.MetadataDirectiveReplace
+	in.ContentType = &want
+	in.Metadata = head.Metadata
+	in.CacheControl = head.CacheControl
+	in.ContentDisposition = head.ContentDisposition
+	in.ContentEncoding = head.ContentEncoding
+	in.ContentLanguage = head.ContentLanguage
+	return nil
 }
 
 // ---------- listing / stat ----------

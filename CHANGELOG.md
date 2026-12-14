@@ -4,6 +4,15 @@ All notable changes are listed here. The project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may
 break configuration.
 
+## Unreleased
+
+- Uploads and renames set `Content-Type` from the file extension. Until
+  now every object was stored as `application/octet-stream`, so a bucket
+  served over HTTP made browsers download `.html`, images and stylesheets
+  instead of showing them. Objects written by earlier versions keep their
+  type: copy each onto itself with `aws s3api copy-object
+  --metadata-directive REPLACE --content-type <type>`.
+
 ## 0.2.2 — 2026-11-05
 
 - `keyboard-interactive` login, **on by default**: it asks for the user's
