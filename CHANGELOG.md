@@ -11,7 +11,11 @@ break configuration.
   served over HTTP made browsers download `.html`, images and stylesheets
   instead of showing them. Objects written by earlier versions keep their
   type: copy each onto itself with `aws s3api copy-object
-  --metadata-directive REPLACE --content-type <type>`.
+  --metadata-directive REPLACE --content-type <type>`. `REPLACE` drops
+  every header the request leaves out, so pass back what `head-object`
+  reports for the object: `--metadata`, `--cache-control`,
+  `--content-encoding`, `--content-disposition`, `--content-language`,
+  `--expires` and `--website-redirect-location`.
 
 ## 0.2.2 — 2026-11-05
 
