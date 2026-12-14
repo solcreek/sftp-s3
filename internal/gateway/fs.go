@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -214,6 +215,10 @@ func (u *userFS) retype(ctx context.Context, in *s3.CopyObjectInput, src, dst st
 	in.ContentDisposition = head.ContentDisposition
 	in.ContentEncoding = head.ContentEncoding
 	in.ContentLanguage = head.ContentLanguage
+	in.WebsiteRedirectLocation = head.WebsiteRedirectLocation
+	if t, err := http.ParseTime(aws.ToString(head.ExpiresString)); err == nil {
+		in.Expires = &t
+	}
 	return nil
 }
 

@@ -487,7 +487,12 @@ func TestRenameSetsContentTypeOfTarget(t *testing.T) {
 
 	key := e.base + "alice/kept.bin"
 	if _, err := e.s3.PutObject(context.Background(), &s3.PutObjectInput{Bucket: &e.bucket, Key: &key,
-		Body: bytesReader([]byte("x")), Metadata: map[string]string{"owner": "alice"}, ContentDisposition: aws.String("inline")}); err != nil {
+		Body: bytesReader([]byte("x")), Metadata: map[string]string{"owner": "alice"}, ContentDisposition: aws.String("inline"),
+		WebsiteRedirectLocation: aws.String("/elsewhere"), Expires: aws.Time(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := e.s3.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: &e.bucket, Key: &key})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Rename("/kept.bin", "/kept.txt"); err != nil {
@@ -497,8 +502,13 @@ func TestRenameSetsContentTypeOfTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Metadata["owner"] != "alice" || aws.ToString(out.ContentDisposition) != "inline" {
-		t.Fatalf("rename dropped metadata: %v, Content-Disposition %q", out.Metadata, aws.ToString(out.ContentDisposition))
+	if out.Metadata["owner"] != "alice" || aws.ToString(out.ContentDisposition) != "inline" || aws.ToString(out.WebsiteRedirectLocation) != "/elsewhere" {
+		t.Fatalf("rename dropped metadata: %v, Content-Disposition %q, redirect %q",
+			out.Metadata, aws.ToString(out.ContentDisposition), aws.ToString(out.WebsiteRedirectLocation))
+	}
+	// Not every store keeps Expires; where it does, the rename must too.
+	if want := aws.ToString(before.ExpiresString); want != "" && aws.ToString(out.ExpiresString) != want {
+		t.Fatalf("rename changed Expires from %q to %q", want, aws.ToString(out.ExpiresString))
 	}
 
 	if err := c.Rename("/missing.html", "/x.html"); !errors.Is(err, os.ErrNotExist) {
