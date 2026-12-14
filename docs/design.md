@@ -34,8 +34,9 @@ touches local disk.
   rename's copy, so a bucket served over HTTP (CloudFront, S3 website)
   returns `index.html` as `text/html`. An unknown extension sets none and
   the store's default applies. A rename that changes the type replaces the
-  object's metadata, and carries its user metadata and `Cache-Control`,
-  `Content-Disposition`, `Content-Encoding` and `Content-Language` over.
+  object's metadata, and carries its user metadata, `Cache-Control`,
+  `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`
+  and website redirect over.
 
 ## S3-compatible stores
 
