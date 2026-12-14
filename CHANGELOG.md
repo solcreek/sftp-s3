@@ -6,16 +6,18 @@ break configuration.
 
 ## Unreleased
 
-- Uploads and renames set `Content-Type` from the file extension. Until
-  now every object was stored as `application/octet-stream`, so a bucket
-  served over HTTP made browsers download `.html`, images and stylesheets
-  instead of showing them. Objects written by earlier versions keep their
-  type: copy each onto itself with `aws s3api copy-object
+- Uploads and renames set `Content-Type` for recognized file extensions.
+  This lets HTTP clients render files such as HTML pages previously
+  served as `application/octet-stream`. Existing objects keep their
+  type. To update one, copy it onto itself with
+  `aws s3api copy-object
   --metadata-directive REPLACE --content-type <type>`. `REPLACE` drops
   every header the request leaves out, so pass back what `head-object`
-  reports for the object: `--metadata`, `--cache-control`,
+  reports for the object, including `--metadata`, `--cache-control`,
   `--content-encoding`, `--content-disposition`, `--content-language`,
   `--expires` and `--website-redirect-location`.
+- Renaming a file to the same key no longer risks deleting it on stores
+  that accept self-copies.
 
 ## 0.2.2 — 2026-11-05
 

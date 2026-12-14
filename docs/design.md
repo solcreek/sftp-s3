@@ -30,13 +30,16 @@ touches local disk.
   WinSCP and FileZilla upload to `name.filepart` and then rename, which
   doubles the write for big files. Turning off temporary-file upload on the
   client avoids that.
-- **Content-Type** comes from the key's extension, on upload and on the
-  rename's copy, so a bucket served over HTTP (CloudFront, S3 website)
-  returns `index.html` as `text/html`. An unknown extension sets none and
-  the store's default applies. A rename that changes the type replaces the
-  object's metadata, and carries its user metadata, `Cache-Control`,
-  `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Expires`
-  and website redirect over.
+- **Content-Type** is inferred from the final extension using Go's MIME
+  database and the host's mappings. For example, both a direct upload to
+  `index.html` and a rename from `index.html.filepart` produce `text/html`.
+  An unknown extension uses the store's default on upload and keeps the
+  source type on rename. For a known destination type, rename reads the
+  source headers with `HeadObject`. If the type differs, the copy replaces
+  metadata, carrying over user metadata, `Cache-Control`, `Expires`,
+  `Content-Disposition`, `Content-Encoding`, `Content-Language` and the
+  S3 website redirect location. Renaming a file to the same key only
+  checks that it exists.
 
 ## S3-compatible stores
 

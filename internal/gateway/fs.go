@@ -47,7 +47,7 @@ func (u *userFS) dirKey(p string) string {
 }
 
 // contentType returns the type for key's extension, or "" to leave the
-// store's default. The image has /etc/mime.types, so Go's table is complete.
+// store's default. Go augments its built-in types from the host's MIME database.
 func contentType(key string) string { return mime.TypeByExtension(path.Ext(key)) }
 
 // isRoot reports whether p names the user's root directory, which cannot be
