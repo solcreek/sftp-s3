@@ -52,7 +52,7 @@ func (e *env) storeContents() map[string]storedFile {
 //
 // File names include characters that need escaping in a copy request.
 func TestPropertyFileOperationsMatchTheModel(t *testing.T) {
-	r := propRand(t)
+	seed := propSeed(t)
 	names := []string{"a.html", "a.html.filepart", "b.txt", "c", "d.css", "d.css.filepart", "e.json", "e f.html", "g+h.txt", "i%20j.txt", "k&l=m?.csv", "日本.txt"}
 	runs, steps := 12, 25
 	if testing.Short() {
@@ -60,6 +60,7 @@ func TestPropertyFileOperationsMatchTheModel(t *testing.T) {
 	}
 	for run := range runs {
 		t.Run(fmt.Sprint(run), func(t *testing.T) {
+			r := runRand(seed, run)
 			e := newEnv(t)
 			c := e.sftp("alice")
 			e.put("alice/.probe", nil)
@@ -227,13 +228,14 @@ func TestPropertyRenameKeepsHeaders(t *testing.T) {
 // once, as a directory exactly when a marker or a file lies under it, and
 // stat agrees with the listing.
 func TestPropertyListingNamesEachChildOnce(t *testing.T) {
-	r := propRand(t)
+	seed := propSeed(t)
 	runs := 15
 	if testing.Short() {
 		runs = 3
 	}
 	for run := range runs {
 		t.Run(fmt.Sprint(run), func(t *testing.T) {
+			r := runRand(seed, run)
 			e := newEnv(t)
 			c := e.sftp("alice")
 			wantDir := map[string]bool{} // child of /d -> is a directory

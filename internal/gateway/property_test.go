@@ -28,6 +28,14 @@ import (
 // seed; PROPERTY_SEED=<seed> replays it.
 func propRand(t *testing.T) *rand.Rand {
 	t.Helper()
+	seed := propSeed(t)
+	return rand.New(rand.NewPCG(seed, seed))
+}
+
+// propSeed returns the seed for one property test, logged if it fails. Each
+// subtest draws from runRand(seed, run), so one subtest replays on its own.
+func propSeed(t *testing.T) uint64 {
+	t.Helper()
 	seed := rand.Uint64()
 	if s := os.Getenv("PROPERTY_SEED"); s != "" {
 		var err error
@@ -40,8 +48,10 @@ func propRand(t *testing.T) *rand.Rand {
 			t.Logf("replay with PROPERTY_SEED=%d", seed)
 		}
 	})
-	return rand.New(rand.NewPCG(seed, seed))
+	return seed
 }
+
+func runRand(seed uint64, run int) *rand.Rand { return rand.New(rand.NewPCG(seed, uint64(run))) }
 
 func randBytesFrom(r *rand.Rand, n int) []byte {
 	b := make([]byte, n)
