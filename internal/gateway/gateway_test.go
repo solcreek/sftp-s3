@@ -522,15 +522,32 @@ func TestRenameOntoItselfKeepsTheFile(t *testing.T) {
 	e := newEnv(t)
 	c := e.sftp("alice")
 	e.put("alice/page.html", []byte("<p>hi</p>"))
-	for _, target := range []string{"/page.html", "/x/../page.html"} {
-		if err := c.Rename("/page.html", target); err != nil {
-			t.Fatalf("Rename to %s: %v", target, err)
+	for _, rename := range []func(string, string) error{c.Rename, c.PosixRename} {
+		for _, target := range []string{"/page.html", "/x/../page.html"} {
+			if err := rename("/page.html", target); err != nil {
+				t.Fatalf("Rename to %s: %v", target, err)
+			}
+			if got, ok := e.object("alice/page.html"); !ok || string(got) != "<p>hi</p>" {
+				t.Fatalf("after renaming onto %s the object is %q, %v", target, got, ok)
+			}
 		}
-		if got, ok := e.object("alice/page.html"); !ok || string(got) != "<p>hi</p>" {
-			t.Fatalf("after renaming onto %s the object is %q, %v", target, got, ok)
+		if err := rename("/missing.html", "/missing.html"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("self-rename of a missing file = %v, want ErrNotExist", err)
 		}
 	}
-	if err := c.Rename("/missing.html", "/missing.html"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("self-rename of a missing file = %v, want ErrNotExist", err)
+}
+
+func TestRenameUnknownExtensionKeepsType(t *testing.T) {
+	e := newEnv(t)
+	c := e.sftp("alice")
+	upload(t, c, "/big.html", make([]byte, 6<<20)) // multipart
+	if got := e.contentType("alice/big.html"); got != "text/html; charset=utf-8" {
+		t.Fatalf("multipart upload Content-Type = %q", got)
+	}
+	if err := c.Rename("/big.html", "/big.unknownext"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.contentType("alice/big.unknownext"); got != "text/html; charset=utf-8" {
+		t.Fatalf("lost multipart upload type: %q", got)
 	}
 }
