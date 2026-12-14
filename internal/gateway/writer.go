@@ -51,12 +51,18 @@ func (w *streamWriter) WriteAt(p []byte, off int64) (int, error) {
 		w.failed = fmt.Errorf("random-access write at %d (stream at %d) is not supported", off, w.off)
 		return 0, w.failed
 	case off > w.off:
-		if w.buffered+int64(len(p)) > w.max {
+		prev := w.pending[off] // an earlier write at off, if any
+		if len(p) <= len(prev) {
+			copy(prev, p) // the rest of the earlier write stays
+			return len(p), nil
+		}
+		grow := int64(len(p) - len(prev))
+		if w.buffered+grow > w.max {
 			w.failed = fmt.Errorf("out-of-order window exceeded %d bytes", w.max)
 			return 0, w.failed
 		}
 		w.pending[off] = append([]byte(nil), p...) // p is reused by pkg/sftp
-		w.buffered += int64(len(p))
+		w.buffered += grow
 		return len(p), nil
 	}
 	if err := w.emit(p); err != nil {

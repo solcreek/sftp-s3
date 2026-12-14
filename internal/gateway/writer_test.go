@@ -229,3 +229,34 @@ func TestStreamWriterEmptyFile(t *testing.T) {
 		t.Fatalf("got %d bytes, err %v; want empty upload", len(b), err)
 	}
 }
+
+// A write ahead of the stream may be rewritten before the stream reaches
+// it; the bytes stored are the last written at each offset.
+func TestStreamWriterRewritesOfParkedChunks(t *testing.T) {
+	up, got := captureUpload()
+	w := newStreamWriter(16, up)
+	for _, wr := range []struct {
+		p   string
+		off int64
+	}{
+		{"AAAAAA", 4},   // parked
+		{"BB", 4},       // shorter: the rest of the first stays
+		{"CC", 12},      // parked
+		{"DDDD", 12},    // longer: replaces it
+		{"EEEEEEEE", 4}, // longer again, over the first's bytes
+		{"0123", 0},
+	} {
+		if _, err := w.WriteAt([]byte(wr.p), wr.off); err != nil {
+			t.Fatalf("WriteAt(%q, %d): %v", wr.p, wr.off, err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if b, _ := got(); string(b) != "0123EEEEEEEEDDDD" {
+		t.Fatalf("stored %q", b)
+	}
+	if w.buffered != 0 {
+		t.Fatalf("%d bytes still counted as parked", w.buffered)
+	}
+}
