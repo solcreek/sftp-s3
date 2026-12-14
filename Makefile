@@ -1,7 +1,7 @@
 # Coverage below this fails `make cover` (and CI).
 COVER_MIN ?= 90
 
-.PHONY: build test cover e2e conformance
+.PHONY: build test cover fuzz e2e conformance
 
 build:
 	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o sftp-s3 .
@@ -15,6 +15,16 @@ cover:
 	go tool cover -html=coverage.out -o coverage.html
 	@go tool cover -func=coverage.out | awk -v min=$(COVER_MIN) \
 		'/^total:/ { pct=$$3+0; printf "total coverage %.1f%% (minimum %d%%)\n", pct, min; exit (pct < min) }'
+
+# `go test` runs only the fuzz targets' seed inputs; this explores each
+# target for FUZZTIME.
+FUZZTIME ?= 30s
+fuzz:
+	@for pkg in . ./internal/gateway/; do \
+		for t in $$(go test -list '^Fuzz' $$pkg | grep '^Fuzz'); do \
+			go test -run '^$$' -fuzz "^$$t$$" -fuzztime $(FUZZTIME) $$pkg || exit 1; \
+		done; \
+	done
 
 # Needs MinIO (or real S3), sshpass and OpenSSH sftp; see scripts/e2e.sh.
 e2e: build

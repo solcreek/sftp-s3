@@ -11,10 +11,15 @@ default tests.
 ```sh
 make test     # go vet + race-enabled unit and integration tests
 make cover    # the same, plus coverage.html; fails below 90% (CI runs this)
+make fuzz     # explore each fuzz target for FUZZTIME (default 30s)
 ```
 
 The integration tests start a real gateway on a loopback port, backed by an
 in-memory S3 (gofakes3), and drive it with the `pkg/sftp` client.
+
+Property tests (`TestProperty*`, `Fuzz*`) check a rule against many
+generated inputs. A failing one logs its seed; `PROPERTY_SEED=<seed>`
+replays it. The file-operation properties also run in a conformance run.
 
 ### Against a real store (conformance)
 
