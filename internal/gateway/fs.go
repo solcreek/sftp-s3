@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -183,8 +184,7 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 			_, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
 			return mapErr(err)
 		}
-		cp := u.bucket + "/" + src
-		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: &cp}
+		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: aws.String(copySource(u.bucket, src))}
 		if err := u.retype(ctx, in, src, dst); err != nil {
 			return mapErr(err)
 		}
@@ -195,6 +195,17 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 		return mapErr(err)
 	}
 	return sftp.ErrSSHFxOpUnsupported
+}
+
+// copySource names bucket/key for CopyObject, which takes it URL-encoded.
+// Unencoded, a key with "%", "+", "?" or non-ASCII characters names another
+// object or none, depending on the store.
+func copySource(bucket, key string) string {
+	segs := strings.Split(bucket+"/"+key, "/")
+	for i, s := range segs {
+		segs[i] = strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+	}
+	return strings.Join(segs, "/")
 }
 
 // retype makes a rename copy give dst the Content-Type of its extension: a
