@@ -25,6 +25,9 @@ break configuration.
 - Uploads respect SFTP open flags: `O_APPEND` is rejected as unsupported
   instead of silently overwriting, and `O_CREATE|O_EXCL` fails if the
   target object already exists.
+- Downloads pin to the object's `ETag` and `Content-Length`, so an
+  overwrite mid-transfer fails loudly instead of returning mixed bytes,
+  and reading to EOF skips an extra past-EOF S3 request.
 
 ## 0.2.3 — 2026-12-14
 
