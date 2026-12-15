@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"slices"
 	"sync"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/pkg/sftp"
 )
@@ -566,5 +569,95 @@ func TestRenameKeysThatNeedEncoding(t *testing.T) {
 		if _, ok := e.object("alice/" + name + ".filepart"); ok {
 			t.Fatalf("rename of %q left the source", name)
 		}
+	}
+}
+
+func TestUploadOpenFlags(t *testing.T) {
+	e := newEnv(t)
+	e.put("alice/existing.txt", []byte("original"))
+	c := e.sftp("alice")
+
+	// Append is unsupported (both on existing and missing targets).
+	isOpUnsupported := func(err error) bool {
+		var se *sftp.StatusError
+		return errors.As(err, &se) && se.FxCode() == sftp.ErrSSHFxOpUnsupported
+	}
+	for _, flags := range []int{os.O_WRONLY | os.O_APPEND, os.O_WRONLY | os.O_CREATE | os.O_APPEND} {
+		if f, err := c.OpenFile("/existing.txt", flags); err == nil {
+			f.Close()
+			t.Fatalf("OpenFile(/existing.txt, %#x) succeeded; want ErrSSHFxOpUnsupported", flags)
+		} else if !isOpUnsupported(err) {
+			t.Fatalf("OpenFile(/existing.txt, %#x) = %v, want ErrSSHFxOpUnsupported", flags, err)
+		}
+	}
+	if f, err := c.OpenFile("/new-append.txt", os.O_WRONLY|os.O_CREATE|os.O_APPEND); err == nil {
+		f.Close()
+		t.Fatal("OpenFile(/new-append.txt, O_APPEND) succeeded")
+	} else if !isOpUnsupported(err) {
+		t.Fatalf("OpenFile(/new-append.txt, O_APPEND) = %v, want ErrSSHFxOpUnsupported", err)
+	}
+	if got, ok := e.object("alice/existing.txt"); !ok || string(got) != "original" {
+		t.Fatalf("existing.txt after refused append = %q, %v", got, ok)
+	}
+	if _, ok := e.object("alice/new-append.txt"); ok {
+		t.Fatal("new-append.txt was created despite refused append")
+	}
+
+	// O_CREATE|O_EXCL fails immediately when the target exists.
+	if f, err := c.OpenFile("/existing.txt", os.O_WRONLY|os.O_CREATE|os.O_EXCL); err == nil {
+		f.Close()
+		t.Fatal("OpenFile(/existing.txt, O_EXCL) succeeded")
+	}
+	if got, ok := e.object("alice/existing.txt"); !ok || string(got) != "original" {
+		t.Fatalf("existing.txt after refused O_EXCL = %q, %v", got, ok)
+	}
+
+	// O_CREATE|O_EXCL succeeds when the target does not exist.
+	f, err := c.OpenFile("/exclusive.txt", os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatalf("OpenFile(/exclusive.txt, O_EXCL): %v", err)
+	}
+	if _, err := f.Write([]byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close(/exclusive.txt): %v", err)
+	}
+	if got, ok := e.object("alice/exclusive.txt"); !ok || string(got) != "fresh" {
+		t.Fatalf("exclusive.txt = %q, %v", got, ok)
+	}
+
+	// O_CREATE|O_EXCL race: object created after OpenFile cannot be overwritten on Close.
+	raced, err := c.OpenFile("/race.txt", os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatalf("OpenFile(/race.txt, O_EXCL): %v", err)
+	}
+	e.put("alice/race.txt", []byte("winner"))
+	if _, err := raced.Write([]byte("loser")); err != nil {
+		t.Fatal(err)
+	}
+	if err := raced.Close(); err == nil {
+		t.Fatal("Close(/race.txt) succeeded after concurrent create")
+	}
+	if got, ok := e.object("alice/race.txt"); !ok || string(got) != "winner" {
+		t.Fatalf("race.txt = %q, %v; want winner", got, ok)
+	}
+
+	// Store error other than NotFound during O_EXCL HeadObject fails OpenFile.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+	eErr := newEnv(t, func(cfg *Config) {
+		cfg.Client = s3.New(s3.Options{
+			Region:       "us-east-1",
+			BaseEndpoint: aws.String(srv.URL),
+			UsePathStyle: true,
+			Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+		})
+	})
+	if f, err := eErr.sftp("alice").OpenFile("/x.txt", os.O_WRONLY|os.O_CREATE|os.O_EXCL); err == nil {
+		f.Close()
+		t.Fatal("OpenFile on forbidden store with O_EXCL succeeded")
 	}
 }

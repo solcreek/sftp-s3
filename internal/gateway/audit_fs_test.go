@@ -223,6 +223,30 @@ func TestAuditUploadRefusedByTheStore(t *testing.T) {
 	noSecrets(t, logs, "carol-pw")
 }
 
+func TestAuditUploadOpenFlagRefusals(t *testing.T) {
+	logs := captureJSON(t)
+	e := newEnv(t)
+	e.put("alice/existing.txt", []byte("original"))
+	c, conn := e.session()
+	if f, err := c.OpenFile("/existing.txt", os.O_WRONLY|os.O_APPEND); err == nil {
+		f.Close()
+		t.Fatal("append succeeded")
+	}
+	if f, err := c.OpenFile("/existing.txt", os.O_WRONLY|os.O_CREATE|os.O_EXCL); err == nil {
+		f.Close()
+		t.Fatal("excl succeeded")
+	}
+	c.Close()
+	conn.Close()
+
+	evs := stopAndCollect(t, e, logs)
+	if got := fmt.Sprint(eventNames(evs)); got != "[login upload upload session_end]" {
+		t.Fatalf("events %s", got)
+	}
+	failed(t, evs[1], evUpload, "unsupported")
+	failed(t, evs[2], evUpload, "file already exists")
+}
+
 // s3Reader on its own: a store error mid-download, Close twice.
 func TestS3ReaderReportsOnce(t *testing.T) {
 	client, bucket, _ := memoryStore(t)
