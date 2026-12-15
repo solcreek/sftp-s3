@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"slices"
@@ -49,8 +51,11 @@ func pick[T any](r *rand.Rand, xs ...T) T { return xs[r.IntN(len(xs))] }
 // Any SFTP_USERS value either fails to load, or loads every entry it holds
 // with its credential unchanged: no entry is skipped or cut short.
 func FuzzParseUsersDropsNothing(f *testing.F) {
+	seedPub, _ := ssh.NewPublicKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public())
+	seedKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(seedPub)))
 	for _, s := range []string{"alice:pw", "alice:pa,ss", "alice:pw,bob:pw2", "alice:a:b", " alice : pw ",
-		"# c\nalice:pw\n\nbob:x,y", "alice:", ":pw", "a.b:pw", "alice:pw,alice:pw2", "alice:$2a$10$x", "alice:ssh-ed25519 AAAA"} {
+		"# c\nalice:pw\n\nbob:x,y", "alice:", ":pw", "a.b:pw", "alice:pw,alice:pw2", "alice:$2a$10$x",
+		"alice:ssh-ed25519 AAAA", "alice:" + seedKey, "alice:" + seedKey + " a, b\nbob:pw"} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -82,6 +87,16 @@ func FuzzParseUsersDropsNothing(f *testing.F) {
 				if u.PasswordHash != cred {
 					t.Fatalf("parseUsers(%q): %s's hash is %q, want %q", s, name, u.PasswordHash, cred)
 				}
+			case "key":
+				wantKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(cred))
+				if err != nil {
+					t.Fatalf("ParseAuthorizedKey(%q): %v", cred, err)
+				}
+				if !slices.ContainsFunc(u.Keys, func(k ssh.PublicKey) bool { return bytes.Equal(k.Marshal(), wantKey.Marshal()) }) {
+					t.Fatalf("parseUsers(%q): %s is missing key %q", s, name, cred)
+				}
+			case "bad key":
+				t.Fatalf("parseUsers(%q) accepted unreadable key in %q", s, entry)
 			}
 		}
 	})
@@ -90,30 +105,95 @@ func FuzzParseUsersDropsNothing(f *testing.F) {
 // Users written out in either SFTP_USERS layout load back as written.
 func TestPropertyUsersRoundTrip(t *testing.T) {
 	r := propRand(t)
+	hashBytes, err := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := string(hashBytes)
+	genKey := func() (string, ssh.PublicKey) {
+		pub, _, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k, err := ssh.NewPublicKey(pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k))), k
+	}
+	key1Str, key1 := genKey()
+	key2Raw, key2 := genKey()
+	key2Str := key2Raw + " user@host, laptop" // comma in comment, valid in newline layout
+
 	const alphabet = "abcXYZ019:#$@!=. -_"
+	type wantUser struct {
+		password string
+		hash     string
+		keys     []ssh.PublicKey
+		keyLines []string
+	}
 	for range 1000 {
-		want := map[string]string{}
+		multiline := r.IntN(2) == 0
+		want := map[string]*wantUser{}
 		for range 1 + r.IntN(5) {
 			name := pick(r, "alice", "bob", "carol", "d_e", "f-g", "H1")
-			var pw strings.Builder
-			for range 1 + r.IntN(12) {
-				pw.WriteByte(alphabet[r.IntN(len(alphabet))])
+			u := want[name]
+			if u == nil {
+				u = &wantUser{}
+				want[name] = u
 			}
-			p := strings.TrimSpace(pw.String())
-			if p == "" || credentialKind(p) != "password" {
-				continue
+			switch r.IntN(4) {
+			case 0, 1:
+				if u.password != "" || u.hash != "" {
+					continue
+				}
+				var pw strings.Builder
+				for range 1 + r.IntN(12) {
+					pw.WriteByte(alphabet[r.IntN(len(alphabet))])
+				}
+				p := strings.TrimSpace(pw.String())
+				if p == "" || credentialKind(p) != "password" {
+					continue
+				}
+				u.password = p
+			case 2:
+				if u.password != "" || u.hash != "" {
+					continue
+				}
+				u.hash = hash
+			default:
+				if multiline && r.IntN(2) == 0 {
+					u.keys = append(u.keys, key2)
+					u.keyLines = append(u.keyLines, key2Str)
+				} else {
+					u.keys = append(u.keys, key1)
+					u.keyLines = append(u.keyLines, key1Str)
+				}
 			}
-			want[name] = p
-		}
-		if len(want) == 0 {
-			continue
 		}
 		var entries []string
-		for name, pw := range want {
-			entries = append(entries, name+":"+pw)
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			u := want[name]
+			if u.password == "" && u.hash == "" && len(u.keys) == 0 {
+				delete(want, name)
+				continue
+			}
+			if u.password != "" {
+				entries = append(entries, name+":"+u.password)
+			}
+			if u.hash != "" {
+				entries = append(entries, name+":"+u.hash)
+			}
+			for _, kl := range u.keyLines {
+				entries = append(entries, name+":"+kl)
+			}
 		}
+		if len(entries) == 0 {
+			continue
+		}
+		r.Shuffle(len(entries), func(i, j int) { entries[i], entries[j] = entries[j], entries[i] })
 		value := strings.Join(entries, ",")
-		if r.IntN(2) == 0 {
+		if multiline {
 			value = "# users\n\n" + strings.Join(entries, "\n  \n") + "\n"
 		}
 		users, err := parseUsers(value)
@@ -123,9 +203,15 @@ func TestPropertyUsersRoundTrip(t *testing.T) {
 		if len(users) != len(want) {
 			t.Fatalf("parseUsers(%q) loaded %d users, want %d", value, len(users), len(want))
 		}
-		for name, pw := range want {
-			if users[name].Password != pw {
-				t.Fatalf("parseUsers(%q): %s's password is %q, want %q", value, name, users[name].Password, pw)
+		for _, name := range slices.Sorted(maps.Keys(want)) {
+			w, got := want[name], users[name]
+			if got.Password != w.password || got.PasswordHash != w.hash || len(got.Keys) != len(w.keys) {
+				t.Fatalf("parseUsers(%q): %s = %+v, want pw=%q hash=%q %d keys", value, name, got, w.password, w.hash, len(w.keys))
+			}
+			for i, wk := range w.keys {
+				if !slices.ContainsFunc(got.Keys, func(gk ssh.PublicKey) bool { return bytes.Equal(gk.Marshal(), wk.Marshal()) }) {
+					t.Fatalf("parseUsers(%q): %s missing key %d", value, name, i)
+				}
 			}
 		}
 	}
