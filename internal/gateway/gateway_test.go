@@ -643,6 +643,37 @@ func TestUploadOpenFlags(t *testing.T) {
 		t.Fatalf("race.txt = %q, %v; want winner", got, ok)
 	}
 
+	// Multipart (>5 MiB) O_CREATE|O_EXCL succeeds when missing and fails on concurrent create.
+	big := randBytes(t, 6<<20)
+	fBig, err := c.OpenFile("/exclusive-big.bin", os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatalf("OpenFile(/exclusive-big.bin, O_EXCL): %v", err)
+	}
+	if _, err := fBig.ReadFrom(bytes.NewReader(big)); err != nil {
+		t.Fatal(err)
+	}
+	if err := fBig.Close(); err != nil {
+		t.Fatalf("Close(/exclusive-big.bin): %v", err)
+	}
+	if got, ok := e.object("alice/exclusive-big.bin"); !ok || !bytes.Equal(got, big) {
+		t.Fatalf("exclusive-big.bin: ok=%v, len=%d; want %d bytes", ok, len(got), len(big))
+	}
+
+	racedBig, err := c.OpenFile("/race-big.bin", os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		t.Fatalf("OpenFile(/race-big.bin, O_EXCL): %v", err)
+	}
+	e.put("alice/race-big.bin", []byte("winner"))
+	if _, err := racedBig.ReadFrom(bytes.NewReader(big)); err != nil {
+		t.Fatal(err)
+	}
+	if err := racedBig.Close(); err == nil {
+		t.Fatal("Close(/race-big.bin) succeeded after concurrent create")
+	}
+	if got, ok := e.object("alice/race-big.bin"); !ok || string(got) != "winner" {
+		t.Fatalf("race-big.bin = %q, %v; want winner", got, ok)
+	}
+
 	// Store error other than NotFound during O_EXCL HeadObject fails OpenFile.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
