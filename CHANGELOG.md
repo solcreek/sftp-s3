@@ -22,6 +22,9 @@ break configuration.
 - `sftp-s3 import-sftpgo` skips users whose S3 bucket or key prefix the
   gateway would refuse (such as a bucket containing `/` or an unclean
   prefix like `a//b/`).
+- Uploads respect SFTP open flags: `O_APPEND` is rejected as unsupported
+  instead of silently overwriting, and `O_CREATE|O_EXCL` fails if the
+  target object already exists.
 
 ## 0.2.3 — 2026-12-14
 
