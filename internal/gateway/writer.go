@@ -51,6 +51,9 @@ func (w *streamWriter) WriteAt(p []byte, off int64) (int, error) {
 		w.failed = fmt.Errorf("random-access write at %d (stream at %d) is not supported", off, w.off)
 		return 0, w.failed
 	case off > w.off:
+		if len(p) == 0 {
+			return 0, nil
+		}
 		prev := w.pending[off] // an earlier write at off, if any
 		if len(p) <= len(prev) {
 			copy(prev, p) // the rest of the earlier write stays
