@@ -199,7 +199,9 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 
 // copySource names bucket/key for CopyObject, which takes it URL-encoded.
 // Unencoded, a key with "%", "+", "?" or non-ASCII characters names another
-// object or none, depending on the store.
+// object or none, depending on the store. QueryEscape is used rather than
+// PathEscape because PathEscape leaves "+" unencoded, which S3 and gofakes3
+// decode as a space.
 func copySource(bucket, key string) string {
 	segs := strings.Split(bucket+"/"+key, "/")
 	for i, s := range segs {

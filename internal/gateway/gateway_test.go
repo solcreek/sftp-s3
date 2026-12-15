@@ -555,7 +555,7 @@ func TestRenameUnknownExtensionKeepsType(t *testing.T) {
 func TestRenameKeysThatNeedEncoding(t *testing.T) {
 	e := newEnv(t)
 	c := e.sftp("alice")
-	for _, name := range []string{"a b.txt", "a+b.txt", "a%20b.txt", "a?b=c&d.txt", "報告.html", "a#b.txt"} {
+	for _, name := range []string{"a b.txt", "a+b.txt", "a%20b.txt", "a?b=c&d.txt", "報告.html", "a#b.txt", "sub dir/a+b.txt", "資料夾/報告.html"} {
 		upload(t, c, "/"+name+".filepart", []byte(name))
 		if err := c.Rename("/"+name+".filepart", "/"+name); err != nil {
 			t.Fatalf("Rename(%q): %v", name, err)

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"path"
@@ -37,8 +39,16 @@ func (e *env) storeContents() map[string]storedFile {
 		}
 		for _, o := range out.Contents {
 			key := strings.TrimPrefix(*o.Key, e.base)
-			body, _ := e.object(key)
-			got[key] = storedFile{body: body, ctype: e.contentType(key)}
+			obj, err := e.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &e.bucket, Key: o.Key})
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			body, err := io.ReadAll(obj.Body)
+			obj.Body.Close()
+			if err != nil {
+				e.t.Fatal(err)
+			}
+			got[key] = storedFile{body: body, ctype: aws.ToString(obj.ContentType)}
 		}
 	}
 	return got
@@ -53,7 +63,7 @@ func (e *env) storeContents() map[string]storedFile {
 // File names include characters that need escaping in a copy request.
 func TestPropertyFileOperationsMatchTheModel(t *testing.T) {
 	seed := propSeed(t)
-	names := []string{"a.html", "a.html.filepart", "b.txt", "c", "d.css", "d.css.filepart", "e.json", "e f.html", "g+h.txt", "i%20j.txt", "k&l=m?.csv", "日本.txt"}
+	names := []string{"a.html", "a.html.filepart", "b.txt", "c", "d.css", "d.css.filepart", "e.json", "e f.html", "g+h.txt", "i%20j.txt", "k&l=m?.csv", "日本.txt", "sub dir/n+1.txt", "sub dir/n+1.txt.filepart"}
 	runs, steps := 12, 25
 	if testing.Short() {
 		runs = 3
@@ -206,7 +216,6 @@ func TestPropertyRenameKeepsHeaders(t *testing.T) {
 		}
 		for _, h := range []struct{ name, got, want string }{
 			{"Content-Type", aws.ToString(after.ContentType), wantType},
-			{"metadata", fmt.Sprint(after.Metadata), fmt.Sprint(before.Metadata)},
 			{"Cache-Control", aws.ToString(after.CacheControl), aws.ToString(before.CacheControl)},
 			{"Content-Disposition", aws.ToString(after.ContentDisposition), aws.ToString(before.ContentDisposition)},
 			{"Content-Encoding", aws.ToString(after.ContentEncoding), aws.ToString(before.ContentEncoding)},
@@ -217,6 +226,9 @@ func TestPropertyRenameKeepsHeaders(t *testing.T) {
 			if h.got != h.want {
 				t.Fatalf("rename %q -> %q: %s is %q, want %q", from, to, h.name, h.got, h.want)
 			}
+		}
+		if !maps.Equal(after.Metadata, before.Metadata) {
+			t.Fatalf("rename %q -> %q: metadata is %v, want %v", from, to, after.Metadata, before.Metadata)
 		}
 		if err := c.Remove("/" + to); err != nil {
 			t.Fatal(err)
