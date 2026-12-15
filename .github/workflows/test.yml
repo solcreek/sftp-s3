@@ -16,6 +16,11 @@ jobs:
       - run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: make cover
+      # Also run the fixed seed release.yml uses, so a tag cannot fail on
+      # inputs PR CI never tried.
+      - run: go test -count=1 -run '^TestProperty' ./...
+        env:
+          PROPERTY_SEED: "1"
       - uses: actions/upload-artifact@v7
         with:
           name: coverage
