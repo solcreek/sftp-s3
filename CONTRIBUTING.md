@@ -40,9 +40,10 @@ defaults, like `S3_PATH_STYLE` and `S3_CHECKSUM` do.
 
 ### End to end
 
-`make e2e BIG=/path/to/large-file` runs the OpenSSH `sftp` client against
-the built binary and MinIO, and reports throughput and memory. It needs
-`sshpass` and a MinIO server; see `scripts/e2e.sh`.
+`scripts/smoke.sh` runs an OpenSSH `sftp` smoke test (password and key login,
+special-character renames, user isolation, and SIGTERM shutdown) against a
+running S3-compatible store. `make e2e BIG=/path/to/large-file` runs the
+large-file benchmark against MinIO; see `scripts/e2e.sh`.
 
 ## Pull requests
 
