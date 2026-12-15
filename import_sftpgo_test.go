@@ -318,14 +318,23 @@ func TestConvertSFTPGo(t *testing.T) {
 			warn:  []string{`skipped user "a": no S3 bucket`},
 		},
 		{
-			name: "bad prefixes",
+			name: "bad prefixes and buckets",
 			users: []string{
 				s3User("a", fs(`"bucket": "b", "key_prefix": "x"`)),
 				s3User("c", fs(`"bucket": "b", "key_prefix": "/x/"`)),
+				s3User("d", fs(`"bucket": "b", "key_prefix": "a//b/"`)),
+				s3User("e", fs(`"bucket": "b", "key_prefix": "a/../b/"`)),
+				s3User("f", fs(`"bucket": "a/b", "key_prefix": "x/"`)),
 				s3User("ok", fs(`"bucket": "b", "key_prefix": "x/y/"`)),
 			},
 			want: map[string]string{"ok": `"prefix": "x/y/"`},
-			warn: []string{`skipped user "a": key prefix "x" does not end`, `skipped user "c": key prefix "/x/"`},
+			warn: []string{
+				`skipped user "a": key prefix "x" does not end`,
+				`skipped user "c": key prefix "/x/"`,
+				`skipped user "d": prefix "a//b/"`,
+				`skipped user "e": prefix "a/../b/"`,
+				`skipped user "f": bucket "a/b" contains '/'`,
+			},
 		},
 		{
 			name:  "name the server refuses",

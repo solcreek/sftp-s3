@@ -27,7 +27,8 @@ type User struct {
 	Root         string
 }
 
-func (u User) validate() error {
+// Validate reports whether u can be served by a gateway.
+func (u User) Validate() error {
 	switch {
 	case u.Password != "" && u.PasswordHash != "":
 		return errors.New("both a password and a password hash")

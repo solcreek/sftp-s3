@@ -157,7 +157,7 @@ func (s *Server) SetUsers(users map[string]User) error {
 		return errors.New("gateway: at least one user is required")
 	}
 	for name, u := range users {
-		if err := u.validate(); err != nil {
+		if err := u.Validate(); err != nil {
 			return fmt.Errorf("gateway: user %q: %w", name, err)
 		}
 		if u.Bucket == "" && s.cfg.Bucket == "" {

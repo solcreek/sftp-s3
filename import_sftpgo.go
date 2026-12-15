@@ -265,12 +265,13 @@ func convertSFTPGoUser(su sftpgoUser, warn io.Writer) (importedUser, bool) {
 	return u, true
 }
 
-// checkImported runs one converted user through the users file parser, so
-// a user the server would refuse (say, an unusual name) is skipped rather
-// than making the whole file unloadable.
+// checkImported runs one converted user through the users file parser and
+// gateway validation, so a user the server would refuse (say, an unusual
+// name, bucket, or unclean prefix) is skipped rather than making the whole
+// file unloadable.
 func checkImported(u importedUser) error {
 	data, _ := json.Marshal(importedFile{Users: []importedUser{u}})
-	_, err := parseUsersJSON(data, "", "")
+	users, err := parseUsersJSON(data, "", "")
 	if err != nil {
 		// Drop the "users file: user 1 (name)" context; the caller names the user.
 		msg := err.Error()
@@ -279,7 +280,7 @@ func checkImported(u importedUser) error {
 		}
 		return errors.New(msg)
 	}
-	return nil
+	return users[u.Username].Validate()
 }
 
 // isBcrypt reports whether s is a well-formed bcrypt hash. SFTPGo can also
