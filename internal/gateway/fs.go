@@ -122,15 +122,20 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	if _, err := u.client.HeadObject(r.Context(), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key}); err != nil {
+	head, err := u.client.HeadObject(r.Context(), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+	if err != nil {
 		err = mapErr(err)
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
 		return nil, err
 	}
-	return &s3Reader{client: u.client, bucket: u.bucket, key: key, finish: func(n int64, err error) {
+	size := int64(-1)
+	if head.ContentLength != nil {
+		size = *head.ContentLength
+	}
+	return newS3Reader(r.Context(), u.client, u.bucket, key, size, aws.ToString(head.ETag), func(n int64, err error) {
 		u.sess.bytesOut.Add(n)
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
-	}}, nil
+	}), nil
 }
 
 // ---------- commands ----------
