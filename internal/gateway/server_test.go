@@ -478,4 +478,9 @@ func TestSSHAlgorithmsRejectWeak(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("rejected modern algorithms: %v", err)
 	}
+	// x/crypto/ssh automatically offers the legacy libssh alias when
+	// KeyExchangeCurve25519 is enabled.
+	if err := dial(ssh.Config{KeyExchanges: []string{"curve25519-sha256@libssh.org"}}); err != nil {
+		t.Fatalf("rejected legacy curve25519 alias: %v", err)
+	}
 }
