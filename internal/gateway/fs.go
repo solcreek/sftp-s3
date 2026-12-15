@@ -29,7 +29,8 @@ type userFS struct {
 	root       string // "" (the bucket root) or a prefix ending in "/"
 	partSize   int64
 	maxReorder int64
-	sess       *session // logs the operations as audit events
+	sess       *session        // logs the operations as audit events
+	ctx        context.Context // canceled when the SFTP channel closes
 }
 
 // key maps an SFTP path ("/a/b.txt") to an S3 key ("<root>a/b.txt").
@@ -122,7 +123,7 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	head, err := u.client.HeadObject(r.Context(), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+	head, err := u.client.HeadObject(u.ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 	if err != nil {
 		err = mapErr(err)
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
@@ -132,7 +133,7 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if head.ContentLength != nil {
 		size = *head.ContentLength
 	}
-	return newS3Reader(r.Context(), u.client, u.bucket, key, size, aws.ToString(head.ETag), func(n int64, err error) {
+	return newS3Reader(u.ctx, u.client, u.bucket, key, size, aws.ToString(head.ETag), func(n int64, err error) {
 		u.sess.bytesOut.Add(n)
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
 	}), nil
