@@ -72,11 +72,20 @@ var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("dummy"), bcrypt.DefaultCo
 // authenticator.users returns the current set; see Server.SetUsers.
 type authenticator struct {
 	users func() map[string]User
-	delay time.Duration // after a wrong password
+	delay time.Duration       // after a wrong password
+	sleep func(time.Duration) // waits for the failure delay; nil means time.Sleep
 	// locate gives a user's bucket and root. The callbacks record them in
 	// the Permissions they grant, so a session lives where the user set it
 	// authenticated against says, even if SetUsers runs during the login.
 	locate func(name string, u User) (bucket, root string)
+}
+
+func (a authenticator) pause() {
+	if a.sleep != nil {
+		a.sleep(a.delay)
+		return
+	}
+	time.Sleep(a.delay)
 }
 
 func (a authenticator) grant(name string, u User, ext map[string]string) *ssh.Permissions {
@@ -111,11 +120,11 @@ func (a authenticator) password(c ssh.ConnMetadata, pass []byte) (*ssh.Permissio
 func (a authenticator) keyboardInteractive(c ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
 	answers, err := ask("", "", []string{"Password: "}, []bool{false})
 	if err != nil { // also how ssh reports a reply with the wrong number of answers
-		time.Sleep(a.delay)
+		a.pause()
 		return nil, fmt.Errorf("keyboard-interactive for %q: %w", loggedName(c.User()), err)
 	}
 	if len(answers) != 1 { // never index past what ssh checked
-		time.Sleep(a.delay)
+		a.pause()
 		return nil, fmt.Errorf("keyboard-interactive for %q: %d answers to 1 question: %w", loggedName(c.User()), len(answers), errWrongPassword)
 	}
 	return a.checkPassword(c, []byte(answers[0]), map[string]string{extMethod: methodKeyboardInteractive})
@@ -137,7 +146,7 @@ func (a authenticator) checkPassword(c ssh.ConnMetadata, pass []byte, ext map[st
 	if good {
 		return a.grant(c.User(), u, ext), nil
 	}
-	time.Sleep(a.delay)
+	a.pause()
 	reason := errWrongPassword
 	if !ok {
 		reason = errUnknownUser
