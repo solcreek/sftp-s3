@@ -67,6 +67,23 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		u.sess.transfer(evUpload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	pflags := r.Pflags()
+	if pflags.Append {
+		u.sess.transfer(evUpload, u.bucket, key, 0, start, sftp.ErrSSHFxOpUnsupported)
+		return nil, sftp.ErrSSHFxOpUnsupported
+	}
+	excl := pflags.Creat && pflags.Excl
+	if excl {
+		_, err := u.client.HeadObject(r.Context(), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+		if err == nil {
+			u.sess.transfer(evUpload, u.bucket, key, 0, start, os.ErrExist)
+			return nil, os.ErrExist
+		}
+		if mapErr(err) != os.ErrNotExist {
+			u.sess.transfer(evUpload, u.bucket, key, 0, start, err)
+			return nil, err
+		}
+	}
 	up := manager.NewUploader(u.client, func(m *manager.Uploader) {
 		m.PartSize = u.partSize
 		m.Concurrency = 4
@@ -78,6 +95,9 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	u.sess.log.Debug("upload start", "bucket", u.bucket, "key", key)
 	w := newStreamWriter(u.maxReorder, func(body io.Reader) error {
 		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body}
+		if excl {
+			in.IfNoneMatch = aws.String("*")
+		}
 		if t := contentType(key); t != "" {
 			in.ContentType = &t
 		}
