@@ -146,6 +146,47 @@ func TestDownloadRandomAccess(t *testing.T) {
 	}
 }
 
+func TestDownloadFailsWhenObjectChangesMidTransfer(t *testing.T) {
+	e := newEnv(t)
+	first := randBytes(t, readWindow+1024)
+	e.put("alice/changing.bin", first)
+	c := e.sftp("alice")
+	f, err := c.Open("/changing.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	buf := make([]byte, 64)
+	if n, err := f.ReadAt(buf, 0); err != nil || n != 64 || !bytes.Equal(buf, first[:64]) {
+		t.Fatalf("initial ReadAt = %d, %v", n, err)
+	}
+
+	// Overwrite with different bytes of the same length: reading the next
+	// window must fail instead of returning bytes from the new version.
+	second := bytes.Repeat([]byte{0xff}, len(first))
+	e.put("alice/changing.bin", second)
+	if n, err := f.ReadAt(buf, readWindow); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt after same-length overwrite = %d, %v; want error", n, err)
+	}
+
+	// Overwrite with a shorter object: reading past the new length (but
+	// within the original size) must also fail rather than silently truncate.
+	e.put("alice/shortening.bin", first)
+	f2, err := c.Open("/shortening.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	if _, err := f2.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	e.put("alice/shortening.bin", []byte("short"))
+	if n, err := f2.ReadAt(buf, readWindow); err == nil || errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt after shrinking overwrite = %d, %v; want error", n, err)
+	}
+}
+
 func TestOpenMissingFile(t *testing.T) {
 	c := newEnv(t).sftp("alice")
 	if _, err := c.Open("/nope.txt"); !errors.Is(err, os.ErrNotExist) {

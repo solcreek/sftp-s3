@@ -257,7 +257,7 @@ func TestS3ReaderReportsOnce(t *testing.T) {
 	var calls int
 	var sent int64
 	var got error
-	r := &s3Reader{client: client, bucket: bucket, key: "k", finish: func(n int64, err error) { calls++; sent, got = n, err }}
+	r := newS3Reader(ctx, client, bucket, "k", -1, "", func(n int64, err error) { calls++; sent, got = n, err })
 	p := make([]byte, 4)
 	if n, err := r.ReadAt(p, 0); n != 4 || err != nil {
 		t.Fatalf("ReadAt = %d, %v", n, err)
@@ -282,7 +282,7 @@ func TestS3ReaderReportsOnce(t *testing.T) {
 // TransferError alone (the client went away) makes the download failed.
 func TestS3ReaderTransferError(t *testing.T) {
 	var got error
-	r := &s3Reader{finish: func(_ int64, err error) { got = err }}
+	r := newS3Reader(context.Background(), nil, "", "", -1, "", func(_ int64, err error) { got = err })
 	r.TransferError(os.ErrClosed)
 	r.Close()
 	if !errors.Is(got, os.ErrClosed) || !strings.HasPrefix(got.Error(), "transfer aborted") {
