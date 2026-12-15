@@ -19,6 +19,9 @@ break configuration.
 - A ban counts as a repeat, and lasts twice as long as the last one, only
   within `SFTP_BAN_MAX_DURATION` of the end of the last ban, as documented.
   Failed logins in between no longer extend that.
+- `sftp-s3 import-sftpgo` skips users whose S3 bucket or key prefix the
+  gateway would refuse (such as a bucket containing `/` or an unclean
+  prefix like `a//b/`).
 
 ## 0.2.3 — 2026-12-14
 
