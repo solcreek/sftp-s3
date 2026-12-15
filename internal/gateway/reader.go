@@ -112,12 +112,12 @@ func (r *s3Reader) readAt(p []byte, off int64) (int, error) {
 			out.Body.Close()
 			return 0, fmt.Errorf("object changed during download")
 		}
-		r.win, err = io.ReadAll(out.Body)
+		win, err := io.ReadAll(out.Body)
 		out.Body.Close()
 		if err != nil {
 			return 0, err
 		}
-		r.winOff = off
+		r.win, r.winOff = win, off
 	}
 	n := copy(p, r.win[off-r.winOff:])
 	if n < len(p) {

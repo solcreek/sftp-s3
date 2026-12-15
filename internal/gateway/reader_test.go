@@ -244,3 +244,32 @@ func TestS3ReaderCloseCancelsInFlightGet(t *testing.T) {
 		t.Fatalf("ReadAt after Close = %v, want context.Canceled", err)
 	}
 }
+
+func TestS3ReaderFailedBodyReadKeepsPreviousWindow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-199" {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("0123456789"))
+			return
+		}
+		w.Header().Set("Content-Length", "50")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("XXXXX"))
+	}))
+	t.Cleanup(srv.Close)
+
+	r := newS3Reader(context.Background(), testS3Client(srv.URL), "b", "k", 200, "", func(int64, error) {})
+	defer r.Close()
+
+	buf := make([]byte, 4)
+	if n, err := r.ReadAt(buf, 0); err != nil || n != 4 || string(buf) != "0123" {
+		t.Fatalf("initial ReadAt = %d, %q, %v", n, buf, err)
+	}
+	if _, err := r.ReadAt(buf, 100); err == nil {
+		t.Fatal("truncated ReadAt at offset 100 succeeded")
+	}
+	if n, err := r.ReadAt(buf, 0); err != nil || n != 4 || string(buf) != "0123" {
+		t.Fatalf("cached ReadAt after failed read = %d, %q, %v; want 0123", n, buf, err)
+	}
+}
