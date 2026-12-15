@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end smoke test of the built sftp-s3 binary using OpenSSH sftp against
-# an S3-compatible store. Needs: sftp, sshpass, ssh-keygen, curl, cmp.
+# an S3-compatible store. Needs: sftp, sshpass, ssh-keygen, curl, cmp, od, awk.
 set -euo pipefail
 
 BIN=${1:-./sftp-s3}
@@ -14,10 +14,25 @@ export AWS_REGION=${AWS_REGION:-us-east-1}
 
 TMP=$(mktemp -d)
 SRV=""
+
+wait_exit() {
+	local pid=$1 tenths=$2
+	for _ in $(seq "$tenths"); do
+		if ! kill -0 "$pid" 2>/dev/null; then
+			wait "$pid"
+			return $?
+		fi
+		sleep 0.1
+	done
+	kill -KILL "$pid" 2>/dev/null || true
+	wait "$pid" 2>/dev/null || true
+	return 1
+}
+
 cleanup() {
 	if [ -n "$SRV" ]; then
 		kill "$SRV" 2>/dev/null || true
-		wait "$SRV" 2>/dev/null || true
+		wait_exit "$SRV" 50 || true
 	fi
 	rm -rf "$TMP"
 }
@@ -25,7 +40,8 @@ trap cleanup EXIT
 
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$TMP/bob_key"
-ALICE_HASH=$(printf 'alice-secret\n' | "$BIN" -hash-password 2>/dev/null)
+ALICE_PW=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+ALICE_HASH=$(printf '%s\n' "$ALICE_PW" | "$BIN" -hash-password 2>/dev/null)
 BOB_PUB=$(cat "$TMP/bob_key.pub")
 
 cat >"$TMP/users" <<EOF
@@ -33,6 +49,10 @@ alice:$ALICE_HASH
 bob:$BOB_PUB
 EOF
 
+# Clear inherited value forms so _FILE variables never conflict, and isolate
+# objects under a per-run prefix so shared buckets are never clobbered.
+unset SFTP_USERS SFTP_HOST_KEY
+S3_PREFIX="sftp-s3-smoke/$(date -u +%Y%m%dT%H%M%S)-$$/" \
 SFTP_HOST_KEY_FILE="$TMP/host_key" \
 SFTP_USERS_FILE="$TMP/users" \
 SFTP_METRICS_ADDR="127.0.0.1:$METRICS_PORT" \
@@ -57,6 +77,7 @@ SSH_OPTS=(
 	-P "$PORT"
 	-o StrictHostKeyChecking=no
 	-o UserKnownHostsFile=/dev/null
+	-o IdentitiesOnly=yes
 	-o LogLevel=ERROR
 )
 
@@ -65,7 +86,7 @@ printf 'hello sftp-s3\n' >"$TMP/hello.txt"
 printf 'special+chars%%20\n' >"$TMP/special.txt"
 printf '<h1>報告</h1>\n' >"$TMP/report.html"
 
-sshpass -p alice-secret sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -b - alice@127.0.0.1 >"$TMP/alice.out" <<EOF
+SSHPASS="$ALICE_PW" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no -b - alice@127.0.0.1 >"$TMP/alice.out" <<EOF
 mkdir "sub dir"
 put $TMP/hello.txt "secret.txt"
 put $TMP/hello.txt "sub dir/hello.txt"
@@ -84,9 +105,12 @@ EOF
 
 cmp -s "$TMP/special.txt" "$TMP/special.back"
 cmp -s "$TMP/report.html" "$TMP/report.back"
-grep -q "a+b%20c.txt" "$TMP/alice.out"
+awk '/^sftp> ls / {in_ls=1; next} in_ls && /^sftp> / {exit} in_ls {print}' "$TMP/alice.out" | grep -Fq "a+b%20c.txt"
 
-# 2. Public-key login (bob): round-trip and user isolation.
+# Also verify keyboard-interactive login with the same password.
+SSHPASS="$ALICE_PW" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=yes -b - alice@127.0.0.1 >/dev/null <<<"ls"
+
+# 2. Public-key login (bob): round-trip and user isolation (direct and traversal).
 printf 'bob-data\n' >"$TMP/bob.txt"
 sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null <<EOF
 put $TMP/bob.txt bob.txt
@@ -95,23 +119,28 @@ rm bob.txt
 EOF
 cmp -s "$TMP/bob.txt" "$TMP/bob.back"
 
-if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<EOF
-get ../alice/secret.txt $TMP/stolen
-EOF
-then
-	echo "FAIL: bob accessed ../alice" >&2
+if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<<"get secret.txt $TMP/stolen"; then
+	echo "FAIL: bob accessed alice's secret.txt directly" >&2
+	exit 1
+fi
+if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<<"get ../alice/secret.txt $TMP/stolen"; then
+	echo "FAIL: bob accessed ../alice/secret.txt" >&2
 	exit 1
 fi
 
 # 3. Clean up alice's secret.txt and verify wrong password is rejected.
-sshpass -p alice-secret sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -b - alice@127.0.0.1 >/dev/null <<<"rm secret.txt"
-if sshpass -p wrong sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -b - alice@127.0.0.1 >/dev/null 2>&1 <<<"ls"; then
+SSHPASS="$ALICE_PW" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no -b - alice@127.0.0.1 >/dev/null <<<"rm secret.txt"
+if SSHPASS="wrong" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no -b - alice@127.0.0.1 >/dev/null 2>&1 <<<"ls"; then
 	echo "FAIL: wrong password accepted" >&2
 	exit 1
 fi
 
 # 4. Graceful shutdown on SIGTERM.
 kill -TERM "$SRV"
-wait "$SRV"
+if ! wait_exit "$SRV" 50; then
+	echo "FAIL: server did not exit cleanly on SIGTERM" >&2
+	cat "$TMP/server.log" >&2 || true
+	exit 1
+fi
 SRV=""
 echo "PASS OpenSSH sftp smoke test"
