@@ -50,9 +50,10 @@ bob:$BOB_PUB
 EOF
 
 # Clear inherited value forms so _FILE variables never conflict, and isolate
-# objects under a per-run prefix so shared buckets are never clobbered.
+# objects under a random per-run prefix so shared buckets are never clobbered.
 unset SFTP_USERS SFTP_HOST_KEY
-S3_PREFIX="sftp-s3-smoke/$(date -u +%Y%m%dT%H%M%S)-$$/" \
+RUN_ID=$(od -An -tx1 -N8 /dev/urandom | tr -d ' \n')
+S3_PREFIX="sftp-s3-smoke/$RUN_ID/" \
 SFTP_HOST_KEY_FILE="$TMP/host_key" \
 SFTP_USERS_FILE="$TMP/users" \
 SFTP_METRICS_ADDR="127.0.0.1:$METRICS_PORT" \
@@ -88,11 +89,11 @@ printf '<h1>報告</h1>\n' >"$TMP/report.html"
 
 SSHPASS="$ALICE_PW" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAuthentication=no -o KbdInteractiveAuthentication=no -b - alice@127.0.0.1 >"$TMP/alice.out" <<EOF
 mkdir "sub dir"
-put $TMP/hello.txt "secret.txt"
-put $TMP/hello.txt "sub dir/hello.txt"
-put $TMP/special.txt "sub dir/a+b%20c.txt.filepart"
+put "$TMP/hello.txt" "secret.txt"
+put "$TMP/hello.txt" "sub dir/hello.txt"
+put "$TMP/special.txt" "sub dir/a+b%20c.txt.filepart"
 rename "sub dir/a+b%20c.txt.filepart" "sub dir/a+b%20c.txt"
-put $TMP/report.html "報告.html.filepart"
+put "$TMP/report.html" "報告.html.filepart"
 rename "報告.html.filepart" "報告.html"
 ls "sub dir"
 get "sub dir/a+b%20c.txt" "$TMP/special.back"
@@ -113,17 +114,23 @@ SSHPASS="$ALICE_PW" sshpass -e sftp "${SSH_OPTS[@]}" -o BatchMode=no -o PubkeyAu
 # 2. Public-key login (bob): round-trip and user isolation (direct and traversal).
 printf 'bob-data\n' >"$TMP/bob.txt"
 sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null <<EOF
-put $TMP/bob.txt bob.txt
-get bob.txt $TMP/bob.back
-rm bob.txt
+put "$TMP/bob.txt" "bob.txt"
+get "bob.txt" "$TMP/bob.back"
+rm "bob.txt"
 EOF
 cmp -s "$TMP/bob.txt" "$TMP/bob.back"
 
-if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<<"get secret.txt $TMP/stolen"; then
+if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<EOF
+get "secret.txt" "$TMP/stolen"
+EOF
+then
 	echo "FAIL: bob accessed alice's secret.txt directly" >&2
 	exit 1
 fi
-if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<<"get ../alice/secret.txt $TMP/stolen"; then
+if sftp "${SSH_OPTS[@]}" -i "$TMP/bob_key" -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -b - bob@127.0.0.1 >/dev/null 2>&1 <<EOF
+get "../alice/secret.txt" "$TMP/stolen"
+EOF
+then
 	echo "FAIL: bob accessed ../alice/secret.txt" >&2
 	exit 1
 fi
