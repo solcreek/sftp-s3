@@ -20,9 +20,10 @@ cover:
 # target for FUZZTIME.
 FUZZTIME ?= 30s
 fuzz:
-	@for pkg in . ./internal/gateway/; do \
-		for t in $$(go test -list '^Fuzz' $$pkg | grep '^Fuzz'); do \
-			go test -run '^$$' -fuzz "^$$t$$" -fuzztime $(FUZZTIME) $$pkg || exit 1; \
+	@set -e; for pkg in . ./internal/gateway/; do \
+		list=$$(go test -list '^Fuzz' $$pkg); \
+		for t in $$(printf '%s\n' "$$list" | grep '^Fuzz'); do \
+			go test -run '^$$' -fuzz "^$$t$$" -fuzztime $(FUZZTIME) $$pkg; \
 		done; \
 	done
 
