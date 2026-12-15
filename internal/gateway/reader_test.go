@@ -31,11 +31,13 @@ func TestS3ReaderIfMatchAndShortCircuitEOF(t *testing.T) {
 	var ranges []string
 	var ifMatches []string
 	mode := "ok"
+	getETag := `"v1"`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		ranges = append(ranges, r.Header.Get("Range"))
 		ifMatches = append(ifMatches, r.Header.Get("If-Match"))
 		curMode := mode
+		curETag := getETag
 		mu.Unlock()
 		switch curMode {
 		case "412":
@@ -46,7 +48,7 @@ func TestS3ReaderIfMatchAndShortCircuitEOF(t *testing.T) {
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("0123456789"))
 		default:
-			w.Header().Set("ETag", `"v1"`)
+			w.Header().Set("ETag", curETag)
 			w.Header().Set("Content-Length", "10")
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("0123456789"))
@@ -113,6 +115,37 @@ func TestS3ReaderIfMatchAndShortCircuitEOF(t *testing.T) {
 	rChanged.Close()
 	if finishErr == nil || !strings.Contains(finishErr.Error(), "changed") {
 		t.Fatalf("changed ETag finish = %v", finishErr)
+	}
+
+	// Surrounding quotes differing between HEAD and GET still match, while
+	// If-Match keeps the original HEAD ETag and case differences still fail.
+	for _, tc := range []struct {
+		headETag string
+		respETag string
+		wantErr  bool
+	}{
+		{`"v1"`, "v1", false},
+		{"v1", `"v1"`, false},
+		{`"v1"`, `"V1"`, true},
+	} {
+		mu.Lock()
+		mode = "ok"
+		getETag = tc.respETag
+		ifMatches = nil
+		mu.Unlock()
+		finishErr = nil
+		rq := newS3Reader(context.Background(), client, "b", "k", 10, tc.headETag, func(_ int64, err error) { finishErr = err })
+		_, err := rq.ReadAt(buf, 0)
+		rq.Close()
+		if (err != nil) != tc.wantErr || (finishErr != nil) != tc.wantErr {
+			t.Fatalf("head=%q resp=%q: err=%v finishErr=%v, wantErr=%v", tc.headETag, tc.respETag, err, finishErr, tc.wantErr)
+		}
+		mu.Lock()
+		sent := ifMatches[0]
+		mu.Unlock()
+		if sent != tc.headETag {
+			t.Fatalf("head=%q: sent If-Match=%q, want original HEAD value", tc.headETag, sent)
+		}
 	}
 }
 

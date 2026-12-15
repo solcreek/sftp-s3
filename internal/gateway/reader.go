@@ -108,7 +108,7 @@ func (r *s3Reader) readAt(p []byte, off int64) (int, error) {
 			}
 			return 0, err
 		}
-		if r.etag != "" && out.ETag != nil && *out.ETag != r.etag {
+		if r.etag != "" && out.ETag != nil && unquoteETag(*out.ETag) != unquoteETag(r.etag) {
 			out.Body.Close()
 			return 0, fmt.Errorf("object changed during download")
 		}
@@ -124,4 +124,11 @@ func (r *s3Reader) readAt(p []byte, off int64) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+func unquoteETag(s string) string {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return s[1 : len(s)-1]
+	}
+	return s
 }
