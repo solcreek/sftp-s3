@@ -423,11 +423,12 @@ delete the dump when done.
 ## Supported operations
 
 put, get (with random-access reads), ls, stat, mkdir, rmdir (empty
-directories only), rm, rename (up to 5 GB), and chmod/chown/touch (accepted
-and ignored).
+directories only), rm, rename (up to 5 GB), exclusive create
+(`O_CREATE|O_EXCL`, failing if the file already exists), and
+chmod/chown/touch (accepted and ignored).
 
-Not supported: random-access writes such as resuming an upload (S3 objects
-are immutable), symlinks, and `statvfs`.
+Not supported: appending (`O_APPEND`) and random-access writes such as
+resuming an upload (S3 objects are immutable), symlinks, and `statvfs`.
 
 ### Clients
 
