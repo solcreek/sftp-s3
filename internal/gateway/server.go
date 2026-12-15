@@ -299,6 +299,22 @@ func handshakeLogLevel(err error) slog.Level {
 	return slog.LevelInfo
 }
 
+// cancelOnReadErr cancels the session context as soon as reading from the
+// SSH channel returns EOF or an error (including an SSH half-close via
+// CloseWrite / closing only the SFTP client, which does not close reqs).
+type cancelOnReadErr struct {
+	io.ReadWriteCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnReadErr) Read(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Read(p)
+	if err != nil {
+		c.cancel()
+	}
+	return n, err
+}
+
 // serveSession answers channel requests; only the "sftp" subsystem is accepted.
 func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 	defer ch.Close()
@@ -308,9 +324,9 @@ func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 		if !ok {
 			continue
 		}
-		// golang.org/x/crypto/ssh closes reqs when the channel or connection
-		// closes, so canceling here aborts blocked S3 GETs before pkg/sftp
-		// waits for its workers to drain.
+		// Cancel when either the SSH channel reader hits EOF/error (including
+		// half-close) or reqs closes on channel/connection termination, so
+		// blocked S3 GETs abort before pkg/sftp waits for workers to drain.
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go func() {
@@ -319,7 +335,7 @@ func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 		}()
 		sessionFS := *fs
 		sessionFS.ctx = ctx
-		srv := sftp.NewRequestServer(ch, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
+		srv := sftp.NewRequestServer(cancelOnReadErr{ch, cancel}, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
 		if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
 			fs.sess.log.Info("sftp session ended", "err", err)
 		}
