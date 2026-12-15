@@ -28,6 +28,8 @@ break configuration.
 - Downloads pin to the object's `ETag` and `Content-Length`, so an
   overwrite mid-transfer fails loudly instead of returning mixed bytes,
   and reading to EOF skips an extra past-EOF S3 request.
+- The SSH handshake drops weak SHA-1 key-exchange/MAC algorithms and NIST
+  curve key exchanges, keeping modern post-quantum and SHA-2 suites.
 
 ## 0.2.3 — 2026-12-14
 

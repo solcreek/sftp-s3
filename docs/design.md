@@ -95,6 +95,10 @@ result of a real failure:
   algorithm. An rsa key is offered as `rsa-sha2-256`, `rsa-sha2-512` and,
   for old clients, `ssh-rsa` (SHA-1), as `golang.org/x/crypto/ssh` does by
   default.
+- The SSH handshake restricts key exchange and MAC algorithms to modern
+  non-SHA-1 suites (preferring `mlkem768x25519-sha256`, `curve25519-sha256`,
+  AEAD ciphers, and SHA-2 ETM MACs), dropping SHA-1 KEX/MAC and NIST
+  curve KEX algorithms.
 
 ## Audit log
 

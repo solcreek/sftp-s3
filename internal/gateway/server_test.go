@@ -444,3 +444,38 @@ func TestServeReturnsAcceptErrors(t *testing.T) {
 		t.Fatalf("Serve = %v, want the accept error", err)
 	}
 }
+
+func TestSSHAlgorithmsRejectWeak(t *testing.T) {
+	e := newEnv(t)
+	dial := func(cfg ssh.Config) error {
+		c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			Config:          cfg,
+			User:            "alice",
+			Auth:            []ssh.AuthMethod{ssh.Password("alice-pw")},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPK),
+		})
+		if err == nil {
+			c.Close()
+		}
+		return err
+	}
+	if err := dial(ssh.Config{KeyExchanges: []string{ssh.InsecureKeyExchangeDH14SHA1}}); err == nil {
+		t.Fatal("accepted SHA-1 key exchange")
+	}
+	if err := dial(ssh.Config{KeyExchanges: []string{ssh.KeyExchangeECDHP256}}); err == nil {
+		t.Fatal("accepted NIST P-256 key exchange")
+	}
+	if err := dial(ssh.Config{
+		Ciphers: []string{ssh.CipherAES128CTR},
+		MACs:    []string{ssh.HMACSHA1},
+	}); err == nil {
+		t.Fatal("accepted SHA-1 MAC")
+	}
+	if err := dial(ssh.Config{
+		KeyExchanges: []string{ssh.KeyExchangeCurve25519},
+		Ciphers:      []string{ssh.CipherAES128CTR},
+		MACs:         []string{ssh.HMACSHA256ETM},
+	}); err != nil {
+		t.Fatalf("rejected modern algorithms: %v", err)
+	}
+}

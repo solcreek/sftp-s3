@@ -135,6 +135,21 @@ func New(cfg Config) (*Server, error) {
 	}
 	auth := authenticator{users: s.currentUsers, delay: cfg.AuthFailDelay, locate: s.locate}
 	s.sshCfg = &ssh.ServerConfig{
+		Config: ssh.Config{
+			KeyExchanges: []string{
+				ssh.KeyExchangeMLKEM768X25519,
+				ssh.KeyExchangeCurve25519,
+				ssh.KeyExchangeDH16SHA512,
+				ssh.KeyExchangeDH14SHA256,
+			},
+			Ciphers: ssh.SupportedAlgorithms().Ciphers,
+			MACs: []string{
+				ssh.HMACSHA256ETM,
+				ssh.HMACSHA512ETM,
+				ssh.HMACSHA256,
+				ssh.HMACSHA512,
+			},
+		},
 		PasswordCallback:  auth.password,
 		PublicKeyCallback: auth.publicKey,
 		MaxAuthTries:      cfg.MaxAuthTries,
