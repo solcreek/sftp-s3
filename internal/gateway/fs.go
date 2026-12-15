@@ -129,11 +129,17 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
 		return nil, err
 	}
+	etag := aws.ToString(head.ETag)
+	if etag == "" {
+		err := fmt.Errorf("store returned no ETag for %q", key)
+		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
+		return nil, err
+	}
 	size := int64(-1)
 	if head.ContentLength != nil {
 		size = *head.ContentLength
 	}
-	return newS3Reader(u.ctx, u.client, u.bucket, key, size, aws.ToString(head.ETag), func(n int64, err error) {
+	return newS3Reader(u.ctx, u.client, u.bucket, key, size, etag, func(n int64, err error) {
 		u.sess.bytesOut.Add(n)
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
 	}), nil

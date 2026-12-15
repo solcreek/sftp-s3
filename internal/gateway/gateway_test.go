@@ -268,6 +268,24 @@ func TestOpenMissingFile(t *testing.T) {
 	}
 }
 
+func TestDownloadRefusesMissingETag(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected %s request when HEAD returned no ETag", r.Method)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Length", "10")
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t, func(cfg *Config) { cfg.Client = testS3Client(srv.URL) })
+	if f, err := e.sftp("alice").Open("/no-etag.bin"); err == nil {
+		f.Close()
+		t.Fatal("Open without ETag succeeded")
+	}
+}
+
 func TestDirectories(t *testing.T) {
 	e := newEnv(t)
 	c := e.sftp("alice")
