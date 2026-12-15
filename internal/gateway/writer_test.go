@@ -234,17 +234,18 @@ func TestStreamWriterEmptyFile(t *testing.T) {
 // it; the bytes stored are the last written at each offset.
 func TestStreamWriterRewritesOfParkedChunks(t *testing.T) {
 	up, got := captureUpload()
-	w := newStreamWriter(16, up)
+	w := newStreamWriter(10, up)
 	for _, wr := range []struct {
 		p   string
 		off int64
 	}{
-		{"AAAAAA", 4},   // parked
-		{"BB", 4},       // shorter: the rest of the first stays
-		{"CC", 12},      // parked
-		{"DDDD", 12},    // longer: replaces it
-		{"EEEEEEEE", 4}, // longer again, over the first's bytes
-		{"0123", 0},
+		{"AAAAAA", 4}, // parked: 6 bytes
+		{"BB", 4},     // shorter: "BBAAAA" (still 6 bytes)
+		{"CC", 10},    // parked: 8 bytes total
+		{"DDDD", 10},  // longer: replaces it (10 bytes total; old double-count would exceed 10)
+		{"EE", 10},    // shorter: "EEDD"
+		{"", 20},      // empty write ahead of the stream does not park a chunk
+		{"0123", 0},   // fills 0..4 and drains 4..14
 	} {
 		if _, err := w.WriteAt([]byte(wr.p), wr.off); err != nil {
 			t.Fatalf("WriteAt(%q, %d): %v", wr.p, wr.off, err)
@@ -253,7 +254,7 @@ func TestStreamWriterRewritesOfParkedChunks(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if b, _ := got(); string(b) != "0123EEEEEEEEDDDD" {
+	if b, _ := got(); string(b) != "0123BBAAAAEEDD" {
 		t.Fatalf("stored %q", b)
 	}
 	if w.buffered != 0 {
