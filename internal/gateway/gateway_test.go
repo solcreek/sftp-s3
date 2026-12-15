@@ -187,6 +187,63 @@ func TestDownloadFailsWhenObjectChangesMidTransfer(t *testing.T) {
 	}
 }
 
+func TestDownloadDisconnectCancelsBlockedGet(t *testing.T) {
+	getStarted := make(chan struct{})
+	getCanceled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", "100")
+			w.Header().Set("ETag", `"v1"`)
+			return
+		}
+		startOnce.Do(func() { close(getStarted) })
+		<-r.Context().Done()
+		cancelOnce.Do(func() { close(getCanceled) })
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t, func(cfg *Config) { cfg.Client = testS3Client(srv.URL) })
+	c, conn := e.session()
+	f, err := c.Open("/slow.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := f.Read(make([]byte, 16))
+		readErr <- err
+	}()
+
+	select {
+	case <-getStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for GetObject to start")
+	}
+
+	conn.Close()
+
+	select {
+	case <-getCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked GetObject was not canceled on client disconnect")
+	}
+	if err := <-readErr; err == nil {
+		t.Fatal("Read after disconnect succeeded")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("gateway stop hung waiting for disconnected download session")
+	}
+}
+
 func TestOpenMissingFile(t *testing.T) {
 	c := newEnv(t).sftp("alice")
 	if _, err := c.Open("/nope.txt"); !errors.Is(err, os.ErrNotExist) {

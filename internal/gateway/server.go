@@ -308,8 +308,18 @@ func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 		if !ok {
 			continue
 		}
-		go ssh.DiscardRequests(reqs)
-		srv := sftp.NewRequestServer(ch, sftp.Handlers{FileGet: fs, FilePut: fs, FileCmd: fs, FileList: fs})
+		// golang.org/x/crypto/ssh closes reqs when the channel or connection
+		// closes, so canceling here aborts blocked S3 GETs before pkg/sftp
+		// waits for its workers to drain.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			ssh.DiscardRequests(reqs)
+			cancel()
+		}()
+		sessionFS := *fs
+		sessionFS.ctx = ctx
+		srv := sftp.NewRequestServer(ch, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
 		if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
 			fs.sess.log.Info("sftp session ended", "err", err)
 		}
