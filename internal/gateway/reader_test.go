@@ -48,7 +48,9 @@ func TestS3ReaderIfMatchAndShortCircuitEOF(t *testing.T) {
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("0123456789"))
 		default:
-			w.Header().Set("ETag", curETag)
+			if curETag != "" {
+				w.Header().Set("ETag", curETag)
+			}
 			w.Header().Set("Content-Length", "10")
 			w.WriteHeader(http.StatusPartialContent)
 			_, _ = w.Write([]byte("0123456789"))
@@ -127,6 +129,7 @@ func TestS3ReaderIfMatchAndShortCircuitEOF(t *testing.T) {
 		{`"v1"`, "v1", false},
 		{"v1", `"v1"`, false},
 		{`"v1"`, `"V1"`, true},
+		{`"v1"`, "", true},
 	} {
 		mu.Lock()
 		mode = "ok"
