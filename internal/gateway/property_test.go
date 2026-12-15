@@ -302,9 +302,9 @@ type banModel struct {
 	streak   int       // the last ban's place in its run of repeats
 }
 
-func (m *banModel) fail(now time.Time, l *limiter) {
+func (m *banModel) fail(now time.Time, l *limiter) bool {
 	if now.Before(m.until) {
-		return
+		return false
 	}
 	kept := m.failures[:0]
 	for _, f := range m.failures {
@@ -314,7 +314,7 @@ func (m *banModel) fail(now time.Time, l *limiter) {
 	}
 	m.failures = append(kept, now)
 	if len(m.failures) < l.threshold {
-		return
+		return false
 	}
 	if m.streak > 0 && now.Before(m.until.Add(l.maxBan)) {
 		m.streak++
@@ -322,6 +322,7 @@ func (m *banModel) fail(now time.Time, l *limiter) {
 		m.streak = 1
 	}
 	m.failures, m.until = nil, now.Add(l.banLength(m.streak))
+	return true
 }
 
 func TestPropertyLimiterFollowsTheBanRules(t *testing.T) {
@@ -334,6 +335,7 @@ func TestPropertyLimiterFollowsTheBanRules(t *testing.T) {
 		maxBan := ban * time.Duration(1+r.IntN(8))
 		l := newLimiter(1+r.IntN(4), window, ban, maxBan, 1000, clk.now)
 		models := map[netip.Prefix]*banModel{}
+		var totalBans int64
 		var steps []string
 		for range 60 {
 			switch r.IntN(4) {
@@ -351,7 +353,9 @@ func TestPropertyLimiterFollowsTheBanRules(t *testing.T) {
 				if models[k] == nil {
 					models[k] = &banModel{}
 				}
-				models[k].fail(clk.now(), l)
+				if models[k].fail(clk.now(), l) {
+					totalBans++
+				}
 				l.fail(a)
 				steps = append(steps, "fail "+clientName(k))
 			}
@@ -363,10 +367,25 @@ func TestPropertyLimiterFollowsTheBanRules(t *testing.T) {
 					t.Fatalf("run %d (threshold %d, window %v, ban %v, cap %v), after %v: %s banned = %v, want %v",
 						run, l.threshold, window, ban, maxBan, steps, clientName(k), got, want)
 				}
+				if r.IntN(4) == 0 {
+					if allowed := l.allow(a); allowed != !want {
+						t.Fatalf("run %d, after %v: %s allow = %v, want %v", run, steps, clientName(k), allowed, !want)
+					}
+				}
 				if want && !l.hosts[k].until.Equal(m.until) {
 					t.Fatalf("run %d (threshold %d, window %v, ban %v, cap %v), after %v: %s banned until %v, want %v",
 						run, l.threshold, window, ban, maxBan, steps, clientName(k), l.hosts[k].until, m.until)
 				}
+			}
+			activeBans := 0
+			for _, m := range models {
+				if clk.now().Before(m.until) {
+					activeBans++
+				}
+			}
+			if gotTotal, gotNow := l.counts(); gotTotal != totalBans || gotNow != activeBans {
+				t.Fatalf("run %d, after %v: counts() = (%d, %d), want (%d, %d)",
+					run, steps, gotTotal, gotNow, totalBans, activeBans)
 			}
 		}
 	}
@@ -401,9 +420,11 @@ func TestPropertyPasswordChecksAcceptOnlyThePasswordAndDelayEveryRefusal(t *test
 	}
 	users := map[string]User{"alice": {Password: "alice-pw"}, "carol": {PasswordHash: string(hash)}}
 	const delay = 5 * time.Millisecond
+	var slept time.Duration
 	a := authenticator{
 		users:  func() map[string]User { return users },
 		delay:  delay,
+		sleep:  func(d time.Duration) { slept += d },
 		locate: func(string, User) (string, string) { return "b", "" },
 	}
 	guesses := []string{"alice-pw", "carol-pw", "", "wrong", string(hash), "alice-pw ", "ALICE-PW"}
@@ -416,7 +437,7 @@ func TestPropertyPasswordChecksAcceptOnlyThePasswordAndDelayEveryRefusal(t *test
 		askErr := r.IntN(8) == 0
 		interactive := askErr || len(answers) != 1 || r.IntN(2) == 0
 
-		start := time.Now()
+		slept = 0
 		var perms *ssh.Permissions
 		if interactive {
 			perms, err = a.keyboardInteractive(connMeta{user: user}, func(_, _ string, _ []string, _ []bool) ([]string, error) {
@@ -428,15 +449,18 @@ func TestPropertyPasswordChecksAcceptOnlyThePasswordAndDelayEveryRefusal(t *test
 		} else {
 			perms, err = a.password(connMeta{user: user}, []byte(answers[0]))
 		}
-		took := time.Since(start)
 
 		_, known := users[user]
 		want := !askErr && len(answers) == 1 && known && answers[0] == user+"-pw"
 		if (err == nil) != want || (err == nil) != (perms != nil) {
 			t.Fatalf("%s answering %q (interactive %v, ask error %v): err %v, want accepted=%v", user, answers, interactive, askErr, err, want)
 		}
-		if err != nil && took < delay {
-			t.Fatalf("%s answering %q (interactive %v, ask error %v): refused after %v, want at least %v", user, answers, interactive, askErr, took, delay)
+		wantSleep := delay
+		if want {
+			wantSleep = 0
+		}
+		if slept != wantSleep {
+			t.Fatalf("%s answering %q (interactive %v, ask error %v): slept %v, want %v", user, answers, interactive, askErr, slept, wantSleep)
 		}
 		if err != nil && !errors.Is(err, errWrongPassword) && !errors.Is(err, errUnknownUser) && !askErr {
 			t.Fatalf("%s answering %q: refusal %v names no reason", user, answers, err)
