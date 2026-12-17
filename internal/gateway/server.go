@@ -43,6 +43,11 @@ type Config struct {
 	// slot forever.
 	LoginTimeout time.Duration
 
+	// IdleTimeout closes logged-in connections after a period of inactivity
+	// (no SFTP operations or SSH keepalives); 0 means 15 min, negative turns
+	// idle timeouts off.
+	IdleTimeout time.Duration
+
 	// MaxConns caps concurrent connections, logged in or not; 0 means 32.
 	// Further connections are closed at once. Size it to memory: a large
 	// upload holds roughly 120 MiB (parts in flight plus the reorder buffer).
@@ -75,8 +80,9 @@ type Config struct {
 	// Version is reported by the sftp_s3_build_info metric.
 	Version string
 
-	banHosts int              // cap on clients tracked for bans; 0 means 10000
-	clock    func() time.Time // for tests; nil means time.Now
+	banHosts   int              // cap on clients tracked for bans; 0 means 10000
+	drainGrace time.Duration    // grace after last transfer completes during shutdown; 0 means 1 s
+	clock      func() time.Time // for tests; nil means time.Now
 }
 
 // limitWarnEvery throttles the "connection limit reached" log.
@@ -93,6 +99,10 @@ type Server struct {
 
 	metrics metrics
 	serving atomic.Bool // Serve is accepting connections
+
+	mu       sync.Mutex
+	draining bool
+	conns    map[*connGuard]struct{}
 }
 
 // New validates cfg and builds a Server. It needs at least one host key and
@@ -125,11 +135,22 @@ func New(cfg Config) (*Server, error) {
 	if cfg.AuthFailDelay == 0 {
 		cfg.AuthFailDelay = time.Second
 	}
+	if cfg.IdleTimeout == 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.drainGrace == 0 {
+		cfg.drainGrace = defaultDrainGrace
+	}
 	bans, err := newBans(&cfg)
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{cfg: cfg, slots: make(chan struct{}, cfg.MaxConns), bans: bans}
+	s := &Server{
+		cfg:   cfg,
+		slots: make(chan struct{}, cfg.MaxConns),
+		bans:  bans,
+		conns: map[*connGuard]struct{}{},
+	}
 	if err := s.SetUsers(cfg.Users); err != nil {
 		return nil, err
 	}
@@ -191,12 +212,17 @@ func (s *Server) currentUsers() map[string]User { return *s.users.Load() }
 // open sessions drain.
 func (s *Server) Serving() bool { return s.serving.Load() }
 
-// Serve accepts connections until ln is closed, then waits for open
-// sessions to finish. It returns nil when ln was closed.
+// Serve accepts connections until ln is closed, then closes idle connections
+// immediately and waits for active transfers to finish. It returns nil when ln
+// was closed.
 func (s *Server) Serve(ln net.Listener) error {
 	defer s.wg.Wait()
+	defer s.beginDrain()
+	s.mu.Lock()
+	s.draining = false
+	s.mu.Unlock()
 	s.serving.Store(true)
-	defer s.serving.Store(false) // runs before the wait above
+	defer s.serving.Store(false) // runs before beginDrain and wg.Wait above
 	var rejected int
 	var lastWarn time.Time
 	for {
@@ -231,8 +257,45 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
+func (s *Server) register(g *connGuard) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.draining {
+		return false
+	}
+	s.conns[g] = struct{}{}
+	return true
+}
+
+func (s *Server) unregister(g *connGuard) {
+	s.mu.Lock()
+	delete(s.conns, g)
+	s.mu.Unlock()
+}
+
+func (s *Server) beginDrain() {
+	s.mu.Lock()
+	s.draining = true
+	guards := make([]*connGuard, 0, len(s.conns))
+	for g := range s.conns {
+		guards = append(guards, g)
+	}
+	s.mu.Unlock()
+	for _, g := range guards {
+		g.drain()
+	}
+}
+
 func (s *Server) handleConn(nc net.Conn) {
 	defer nc.Close()
+	g := newConnGuard(nc, s.cfg.IdleTimeout, s.cfg.drainGrace)
+	if !s.register(g) {
+		return
+	}
+	defer func() {
+		g.stop()
+		s.unregister(g)
+	}()
 	nc.SetDeadline(time.Now().Add(s.cfg.LoginTimeout))
 	if s.cfg.ProxyProtocol {
 		pc, err := readProxyHeader(nc)
@@ -272,8 +335,11 @@ func (s *Server) handleConn(nc net.Conn) {
 		audit(&s.metrics, log, evLoginFailed, "method", method, "reason", "banned")
 		return
 	}
-	nc.SetDeadline(time.Time{}) // logged in: sessions may idle and transfer as long as they like
-	sess := newSession(log, &s.metrics)
+	if !g.activate(sc, log) {
+		return
+	}
+	nc.SetDeadline(time.Time{}) // logged in: g owns the session's idle timeout now
+	sess := newSession(log, &s.metrics, g)
 	fs := s.userFS(ext[extBucket], ext[extRoot], sess)
 	attrs := []any{"method", method, "bucket", fs.bucket, "root", fs.root}
 	if fp != "" {
@@ -281,7 +347,7 @@ func (s *Server) handleConn(nc net.Conn) {
 	}
 	audit(&s.metrics, log, evLogin, attrs...)
 	defer sess.end()
-	go ssh.DiscardRequests(reqs)
+	go handleRequests(reqs, sess)
 
 	var wg sync.WaitGroup
 	defer wg.Wait() // before sess.end: open files are closed, and logged, first
@@ -314,26 +380,15 @@ func handshakeLogLevel(err error) slog.Level {
 	return slog.LevelInfo
 }
 
-// cancelOnReadErr cancels the session context as soon as reading from the
-// SSH channel returns EOF or an error (including an SSH half-close via
-// CloseWrite / closing only the SFTP client, which does not close reqs).
-type cancelOnReadErr struct {
-	io.ReadWriteCloser
-	cancel context.CancelFunc
-}
-
-func (c cancelOnReadErr) Read(p []byte) (int, error) {
-	n, err := c.ReadWriteCloser.Read(p)
-	if err != nil {
-		c.cancel()
-	}
-	return n, err
-}
-
 // serveSession answers channel requests; only the "sftp" subsystem is accepted.
 func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 	defer ch.Close()
 	for req := range reqs {
+		if req.Type == "keepalive@openssh.com" {
+			fs.sess.touch()
+			req.Reply(true, nil)
+			continue
+		}
 		ok := req.Type == "subsystem" && isSFTP(req.Payload)
 		req.Reply(ok, nil)
 		if !ok {
@@ -345,12 +400,12 @@ func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go func() {
-			ssh.DiscardRequests(reqs)
+			handleRequests(reqs, fs.sess)
 			cancel()
 		}()
 		sessionFS := *fs
 		sessionFS.ctx = ctx
-		srv := sftp.NewRequestServer(cancelOnReadErr{ch, cancel}, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
+		srv := sftp.NewRequestServer(sessionChannel{ReadWriteCloser: ch, cancel: cancel, sess: fs.sess}, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
 		if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
 			fs.sess.log.Info("sftp session ended", "err", err)
 		}

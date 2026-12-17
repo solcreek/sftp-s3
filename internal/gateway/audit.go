@@ -79,16 +79,54 @@ type session struct {
 	start    time.Time
 	bytesIn  atomic.Int64 // upload payload
 	bytesOut atomic.Int64 // download payload
+	guard    *connGuard
 }
 
-func newSession(log *slog.Logger, m *metrics) *session {
-	return &session{log: log, metrics: m, start: time.Now()}
+func newSession(log *slog.Logger, m *metrics, guard *connGuard) *session {
+	return &session{log: log, metrics: m, start: time.Now(), guard: guard}
+}
+
+func (s *session) touch() {
+	if s != nil && s.guard != nil {
+		s.guard.touch()
+	}
+}
+
+func (s *session) beginOp() {
+	if s != nil && s.guard != nil {
+		s.guard.beginOp()
+	}
+}
+
+func (s *session) endOp() {
+	if s != nil && s.guard != nil {
+		s.guard.endOp()
+	}
+}
+
+func (s *session) beginTransfer() {
+	if s != nil && s.guard != nil {
+		s.guard.beginTransfer()
+	}
+}
+
+func (s *session) endTransfer() {
+	if s != nil && s.guard != nil {
+		s.guard.endTransfer()
+	}
 }
 
 // end logs session_end.
 func (s *session) end() {
-	audit(s.metrics, s.log, evSessionEnd, "duration_ms", time.Since(s.start).Milliseconds(),
-		"bytes_in", s.bytesIn.Load(), "bytes_out", s.bytesOut.Load())
+	if s.guard != nil {
+		s.guard.stop()
+	}
+	attrs := []any{"duration_ms", time.Since(s.start).Milliseconds(),
+		"bytes_in", s.bytesIn.Load(), "bytes_out", s.bytesOut.Load()}
+	if s.guard != nil && s.guard.idleTimedOut() {
+		attrs = append(attrs, "reason", closeReasonIdle)
+	}
+	audit(s.metrics, s.log, evSessionEnd, attrs...)
 }
 
 // transfer logs an upload or download of n bytes that began at start.

@@ -30,6 +30,7 @@ type s3Reader struct {
 	// finish is called once, when the handle closes, with the bytes sent
 	// and the first read or transfer error.
 	finish func(sent int64, err error)
+	sess   *session
 	sent   int64
 	err    error
 	closed bool
@@ -44,6 +45,8 @@ func newS3Reader(ctx context.Context, client *s3.Client, bucket, key string, siz
 }
 
 func (r *s3Reader) ReadAt(p []byte, off int64) (int, error) {
+	r.sess.beginOp()
+	defer r.sess.endOp()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n, err := r.readAt(p, off)
@@ -56,6 +59,8 @@ func (r *s3Reader) ReadAt(p []byte, off int64) (int, error) {
 
 // Close reports the download to finish.
 func (r *s3Reader) Close() error {
+	r.sess.beginOp()
+	defer r.sess.endOp()
 	r.cancel()
 	r.mu.Lock()
 	defer r.mu.Unlock()
