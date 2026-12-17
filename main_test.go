@@ -14,6 +14,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/johannesboyne/gofakes3"
@@ -87,21 +88,30 @@ func TestLoadConfig(t *testing.T) {
 	if opts.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenRequired {
 		t.Fatal("custom endpoint did not get compatible checksum mode")
 	}
-	if cfg.PartSize != 0 {
-		t.Fatalf("PartSize = %d, want 0 (gateway default)", cfg.PartSize)
+	if cfg.PartSize != 0 || cfg.IdleTimeout != 0 {
+		t.Fatalf("PartSize = %d, IdleTimeout = %v; want 0 (gateway defaults)", cfg.PartSize, cfg.IdleTimeout)
 	}
 
 	cfg, err = loadConfig(context.Background(), envMap(map[string]string{
 		"S3_BUCKET": "b", "SFTP_USERS": "a:b", "S3_ENDPOINT": "https://x.example",
 		"S3_REGION": "auto", "S3_PATH_STYLE": "false", "S3_CHECKSUM": "when_supported", "S3_PART_SIZE_MB": "16",
-		"SFTP_MAX_CONNECTIONS": "4", "SFTP_PROXY_PROTOCOL": "on",
+		"SFTP_MAX_CONNECTIONS": "4", "SFTP_IDLE_TIMEOUT": "10m", "SFTP_PROXY_PROTOCOL": "on",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if o := cfg.Client.Options(); o.Region != "auto" || o.UsePathStyle ||
-		o.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenSupported || cfg.PartSize != 16<<20 || cfg.MaxConns != 4 || !cfg.ProxyProtocol {
-		t.Fatalf("overrides not applied: region %q path %v checksum %v part %d", o.Region, o.UsePathStyle, o.RequestChecksumCalculation, cfg.PartSize)
+		o.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenSupported || cfg.PartSize != 16<<20 || cfg.MaxConns != 4 || cfg.IdleTimeout != 10*time.Minute || !cfg.ProxyProtocol {
+		t.Fatalf("overrides not applied: region %q path %v checksum %v part %d idle %v", o.Region, o.UsePathStyle, o.RequestChecksumCalculation, cfg.PartSize, cfg.IdleTimeout)
+	}
+
+	for _, off := range []string{"0", "0s"} {
+		cfg, err = loadConfig(context.Background(), envMap(map[string]string{
+			"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": off,
+		}))
+		if err != nil || cfg.IdleTimeout >= 0 {
+			t.Fatalf("SFTP_IDLE_TIMEOUT=%s: IdleTimeout %v, err %v; want negative (off)", off, cfg.IdleTimeout, err)
+		}
 	}
 
 	// Without S3_ENDPOINT the client talks to AWS with virtual-hosted style.
@@ -169,6 +179,10 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"part size not a number", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "S3_PART_SIZE_MB": "8M"}, "S3_PART_SIZE_MB"},
 		{"zero connections", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS": "0"}, "SFTP_MAX_CONNECTIONS"},
 		{"connections not a number", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS": "many"}, "SFTP_MAX_CONNECTIONS"},
+		{"idle timeout too short", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "500ms"}, "SFTP_IDLE_TIMEOUT"},
+		{"idle timeout negative", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "-5s"}, "SFTP_IDLE_TIMEOUT"},
+		{"idle timeout invalid", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "soon"}, "SFTP_IDLE_TIMEOUT"},
+		{"idle timeout too long", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "721h"}, "SFTP_IDLE_TIMEOUT"},
 		{"bad proxy protocol", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_PROXY_PROTOCOL": "v2"}, "SFTP_PROXY_PROTOCOL"},
 		{"bad checksum mode", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "S3_CHECKSUM": "off"}, "S3_CHECKSUM"},
 	}
