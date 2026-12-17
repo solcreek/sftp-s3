@@ -13,6 +13,7 @@ import (
 
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
+	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/solcreek/sftp-s3/internal/gateway"
@@ -181,25 +182,36 @@ func TestRunServesHealthAndMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
+	sc, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.Close()
+	f, err := sc.Create("draining.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
 	if code, body := fetch("/metrics"); code != http.StatusOK ||
 		!strings.Contains(body, "\nsftp_s3_sessions_active 1\n") ||
 		!strings.Contains(body, "\nsftp_s3_logins_total{method=\"password\"} 1\n") {
 		t.Errorf("/metrics: %d\n%s", code, body)
 	}
 
-	cancel() // SIGTERM: stop accepting, drain alice's session
+	cancel() // SIGTERM: stop accepting, drain alice's active transfer
 	waitFor(t, func() bool { code, _ := fetch("/healthz"); return code == http.StatusServiceUnavailable })
 	select {
 	case err := <-done:
-		t.Fatalf("run returned with a session open: %v", err)
+		t.Fatalf("run returned with a transfer open: %v", err)
 	default:
 	}
-	if s, err := conn.NewSession(); err != nil {
-		t.Errorf("open session broke during the drain: %v", err)
-	} else {
-		s.Close()
+	if _, err := f.Write([]byte("drained")); err != nil {
+		t.Errorf("active upload broke during the drain: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Errorf("close active upload during the drain: %v", err)
 	}
 
+	sc.Close()
 	conn.Close()
 	if err := <-done; err != nil {
 		t.Fatalf("run = %v", err)
