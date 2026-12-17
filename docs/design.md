@@ -79,6 +79,13 @@ result of a real failure:
   the proxy's address and a ban would lock everyone out; turn bans off
   there (`SFTP_BAN_THRESHOLD=0`).
 - The SSH handshake and login must finish within 30 s.
+- Logged-in sessions idle out after `SFTP_IDLE_TIMEOUT` (default 15 min; `0`
+  turns it off). SFTP operations pause and re-arm the idle timer so slow S3
+  calls or continuous transfers do not trip it, and SSH
+  `keepalive@openssh.com` requests (global or channel) are answered and
+  refresh the timer. On `SIGTERM`, idle connections are closed immediately
+  while sessions with active file transfers stay open until they finish,
+  followed by a short grace window for final SFTP replies.
 - Connections are capped (`SFTP_MAX_CONNECTIONS`). Excess ones are closed
   at once; the warning is logged at most every 10 s.
 - Connections that close before the handshake (load balancer health checks)
