@@ -52,6 +52,17 @@ func (u *userFS) dirKey(p string) string {
 // store's default. Go augments its built-in types from the host's MIME database.
 func contentType(key string) string { return mime.TypeByExtension(path.Ext(key)) }
 
+var errShuttingDown = errors.New("server is shutting down")
+
+// opCtx returns the session context (canceled on channel/connection close),
+// falling back to r.Context() for direct unit calls without an active session.
+func (u *userFS) opCtx(r *sftp.Request) context.Context {
+	if u.ctx != nil {
+		return u.ctx
+	}
+	return r.Context()
+}
+
 // isRoot reports whether p names the user's root directory, which cannot be
 // written, created, removed or renamed: at the bucket root it has no key.
 func isRoot(p string) bool { return path.Clean("/"+p) == "/" }
@@ -75,9 +86,19 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		u.sess.transfer(evUpload, u.bucket, key, 0, start, sftp.ErrSSHFxOpUnsupported)
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
+	if !u.sess.beginTransfer() {
+		u.sess.transfer(evUpload, u.bucket, key, 0, start, errShuttingDown)
+		return nil, errShuttingDown
+	}
+	admitted := true
+	defer func() {
+		if admitted {
+			u.sess.endTransfer()
+		}
+	}()
 	excl := pflags.Creat && pflags.Excl
 	if excl {
-		_, err := u.client.HeadObject(r.Context(), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+		_, err := u.client.HeadObject(u.opCtx(r), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 		if err == nil {
 			u.sess.transfer(evUpload, u.bucket, key, 0, start, os.ErrExist)
 			return nil, os.ErrExist
@@ -108,7 +129,7 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		return err
 	})
 	w.sess = u.sess
-	u.sess.beginTransfer()
+	admitted = false
 	w.finish = func(n int64, err error) {
 		u.sess.endTransfer()
 		u.sess.bytesIn.Add(n)
@@ -130,7 +151,17 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	head, err := u.client.HeadObject(u.ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+	if !u.sess.beginTransfer() {
+		u.sess.transfer(evDownload, u.bucket, key, 0, start, errShuttingDown)
+		return nil, errShuttingDown
+	}
+	admitted := true
+	defer func() {
+		if admitted {
+			u.sess.endTransfer()
+		}
+	}()
+	head, err := u.client.HeadObject(u.opCtx(r), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 	if err != nil {
 		err = mapErr(err)
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
@@ -152,7 +183,7 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
 	})
 	rd.sess = u.sess
-	u.sess.beginTransfer()
+	admitted = false
 	return rd, nil
 }
 
@@ -191,7 +222,7 @@ func (u *userFS) logCmd(r *sftp.Request, err error) {
 }
 
 func (u *userFS) filecmd(r *sftp.Request) error {
-	ctx := r.Context()
+	ctx := u.opCtx(r)
 	switch r.Method {
 	case "Setstat":
 		return nil // chmod/chown/utimes have no S3 equivalent; accept and ignore
@@ -289,7 +320,7 @@ func (u *userFS) retype(ctx context.Context, in *s3.CopyObjectInput, src, dst st
 func (u *userFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	u.sess.beginOp()
 	defer u.sess.endOp()
-	ctx := r.Context()
+	ctx := u.opCtx(r)
 	switch r.Method {
 	case "List":
 		return u.list(ctx, r.Filepath)

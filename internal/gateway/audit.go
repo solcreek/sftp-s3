@@ -104,10 +104,11 @@ func (s *session) endOp() {
 	}
 }
 
-func (s *session) beginTransfer() {
-	if s != nil && s.guard != nil {
-		s.guard.beginTransfer()
+func (s *session) beginTransfer() bool {
+	if s == nil || s.guard == nil {
+		return true
 	}
+	return s.guard.beginTransfer()
 }
 
 func (s *session) endTransfer() {
