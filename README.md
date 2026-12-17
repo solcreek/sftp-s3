@@ -11,14 +11,15 @@ S3 as multipart uploads and never touch local disk.
   integration suite.
 - Each user is confined to `s3://<bucket>/<prefix><user>/`.
 - Hardened for a public port 22: delayed answers to wrong passwords, bans on
-  client IPs that keep failing, a login timeout, and a connection cap.
+  client IPs that keep failing, a login timeout, an idle session timeout,
+  and a connection cap.
 - An [audit log](#audit-log) of logins, uploads, downloads and file
   changes, in JSON for log collectors with `SFTP_LOG_FORMAT=json`.
 - Optional [health check and Prometheus metrics](#metrics-and-health) on a
   separate HTTP port.
-- Graceful shutdown: on SIGTERM it stops accepting and lets open transfers
-  finish. On SIGHUP it [reloads the users](#reloading-users) without
-  dropping sessions.
+- Graceful shutdown: on SIGTERM it stops accepting, closes idle connections
+  at once, and lets open transfers finish. On SIGHUP it
+  [reloads the users](#reloading-users) without dropping sessions.
 
 ## Quick start
 
@@ -50,6 +51,7 @@ sftp -P 2222 alice@localhost                # put / get / ls / mkdir / rm / rena
 | `S3_PREFIX` | `""` | key prefix in front of every user's directory, e.g. `sftp/` |
 | `S3_PART_SIZE_MB` | `8` | multipart part size, 5–5120. S3 allows 10,000 parts, so 8 MiB caps a file at about 80 GB |
 | `SFTP_MAX_CONNECTIONS` | `32` | concurrent connections; budget about 120 MiB of memory per concurrent large upload |
+| `SFTP_IDLE_TIMEOUT` | `15m` | close logged-in sessions after inactivity (Go duration `1s`–`720h`; `0` turns it off); refreshed by SFTP operations and SSH `keepalive@openssh.com` |
 | `SFTP_PROXY_PROTOCOL` | `off` | `on`: every connection must start with a PROXY protocol header (v1 or v2) from a load balancer, and logs show the client address it carries. Make the port reachable only through that load balancer |
 | `SFTP_BAN_THRESHOLD` | `10` | failed logins from one client IP within `SFTP_BAN_WINDOW` that get it banned; `0` turns bans off. See [Failed-login bans](#failed-login-bans) |
 | `SFTP_BAN_WINDOW` | `10m` | how far back failures are counted (Go duration: `90s`, `10m`, `1h`). This and the two below take 1s to 720h (30 days) |
@@ -252,7 +254,7 @@ operation logs exactly one event. Every event also has:
 | `mkdir`, `rmdir` | | `bucket`, `key` (the `dir/` marker), `result`, `error` |
 | `remove`, `setstat` | | `bucket`, `key`, `result`, `error` |
 | `rename` | | `bucket`, `from`, `to` (keys), `result`, `error` |
-| `session_end` | a logged-in connection closed, after its open files | `duration_ms`, `bytes_in`, `bytes_out` (upload and download payload bytes of the session) |
+| `session_end` | a logged-in connection closed, after its open files | `duration_ms`, `bytes_in`, `bytes_out` (upload and download payload bytes of the session), `reason` (`idle_timeout`, present only when closed by `SFTP_IDLE_TIMEOUT`) |
 
 `result` is `ok` or `failed`; `error`, present only when failed, is the
 error's text (from S3, the SFTP stream or the server, never a credential).

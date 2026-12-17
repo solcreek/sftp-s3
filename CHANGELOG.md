@@ -30,6 +30,11 @@ break configuration.
   and reading to EOF skips an extra past-EOF S3 request.
 - The SSH handshake drops weak SHA-1 key-exchange/MAC algorithms and NIST
   curve key exchanges, keeping modern post-quantum and SHA-2 suites.
+- Idle logged-in sessions now close after `SFTP_IDLE_TIMEOUT` (default `15m`;
+  `0` turns it off), refreshed by SFTP activity and SSH
+  `keepalive@openssh.com` requests, logging `reason=idle_timeout` on
+  `session_end`. Graceful shutdown (`SIGTERM`) now closes idle connections at
+  once while letting active uploads and downloads finish.
 
 ## 0.2.3 — 2026-12-14
 
