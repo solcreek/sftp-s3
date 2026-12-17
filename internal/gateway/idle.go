@@ -1,0 +1,261 @@
+package gateway
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+const (
+	defaultIdleTimeout = 15 * time.Minute
+	defaultDrainGrace  = time.Second
+
+	closeReasonIdle     = "idle_timeout"
+	closeReasonShutdown = "shutdown"
+)
+
+// connGuard tracks one connection's idle timer, active SFTP operations,
+// open file transfers, and graceful-shutdown drain state.
+type connGuard struct {
+	idleTimeout time.Duration // <= 0 means off
+	drainGrace  time.Duration
+
+	mu        sync.Mutex
+	closer    io.Closer
+	log       *slog.Logger
+	loggedIn  bool
+	transfers int
+	inFlight  int
+	draining  bool
+	closed    bool
+	idleTimed bool // true only when closed by idle timeout (for session_end reason)
+	timer     *time.Timer
+	timerGen  uint64
+}
+
+func newConnGuard(nc io.Closer, idleTimeout, drainGrace time.Duration) *connGuard {
+	return &connGuard{
+		closer:      nc,
+		idleTimeout: idleTimeout,
+		drainGrace:  drainGrace,
+	}
+}
+
+// activate switches the guard from pre-login to logged-in mode using the SSH
+// connection and session logger, and arms the idle timer if enabled. It returns
+// false if the connection was already closed or draining began concurrently.
+func (g *connGuard) activate(sc io.Closer, log *slog.Logger) bool {
+	g.mu.Lock()
+	if g.closed || g.draining {
+		var closeNow bool
+		if !g.closed {
+			g.closed = true
+			closeNow = true
+		}
+		g.mu.Unlock()
+		if closeNow && sc != nil {
+			sc.Close()
+		}
+		return false
+	}
+	g.closer = sc
+	g.log = log
+	g.loggedIn = true
+	if g.idleTimeout > 0 {
+		g.armTimerLocked(g.idleTimeout, closeReasonIdle)
+	}
+	g.mu.Unlock()
+	return true
+}
+
+// stop disarms any pending timer and marks the guard closed. It does not clear
+// idleTimed, so session.end can still read why the session ended.
+func (g *connGuard) stop() {
+	g.mu.Lock()
+	g.closed = true
+	g.stopTimerLocked()
+	g.mu.Unlock()
+}
+
+func (g *connGuard) idleTimedOut() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.idleTimed
+}
+
+// touch refreshes the idle timer for an active logged-in session.
+func (g *connGuard) touch() {
+	g.mu.Lock()
+	if g.closed || !g.loggedIn || g.inFlight > 0 {
+		g.mu.Unlock()
+		return
+	}
+	if g.draining && g.transfers == 0 {
+		// Never let SSH keepalives or response flushes extend drainGrace.
+		g.mu.Unlock()
+		return
+	}
+	if g.idleTimeout > 0 {
+		g.armTimerLocked(g.idleTimeout, closeReasonIdle)
+	}
+	g.mu.Unlock()
+}
+
+// beginOp pauses the idle timer while an SFTP handler is running so slow S3
+// calls do not cause the connection to time out mid-request.
+func (g *connGuard) beginOp() {
+	g.mu.Lock()
+	g.inFlight++
+	if !g.closed {
+		g.stopTimerLocked()
+	}
+	g.mu.Unlock()
+}
+
+func (g *connGuard) endOp() {
+	g.mu.Lock()
+	g.inFlight--
+	if g.closed || !g.loggedIn || g.inFlight > 0 {
+		g.mu.Unlock()
+		return
+	}
+	if g.draining && g.transfers == 0 {
+		d := g.drainGrace
+		if g.idleTimeout > 0 && g.idleTimeout < d {
+			d = g.idleTimeout
+		}
+		g.armTimerLocked(d, closeReasonShutdown)
+		g.mu.Unlock()
+		return
+	}
+	if g.idleTimeout > 0 {
+		g.armTimerLocked(g.idleTimeout, closeReasonIdle)
+	}
+	g.mu.Unlock()
+}
+
+func (g *connGuard) beginTransfer() {
+	g.mu.Lock()
+	g.transfers++
+	g.mu.Unlock()
+}
+
+func (g *connGuard) endTransfer() {
+	g.mu.Lock()
+	g.transfers--
+	g.mu.Unlock()
+}
+
+// drain starts graceful shutdown on this connection: idle connections (no
+// active transfers and no in-flight SFTP handlers) are closed immediately, while
+// active transfers are allowed to finish before drainGrace closes them.
+func (g *connGuard) drain() {
+	g.mu.Lock()
+	g.draining = true
+	if g.closed || g.transfers > 0 || g.inFlight > 0 {
+		g.mu.Unlock()
+		return
+	}
+	closer, log, ok := g.markClosedLocked(closeReasonShutdown)
+	g.mu.Unlock()
+	if ok {
+		g.finishClose(closer, log, closeReasonShutdown)
+	}
+}
+
+func (g *connGuard) armTimerLocked(d time.Duration, reason string) {
+	g.stopTimerLocked()
+	g.timerGen++
+	gen := g.timerGen
+	g.timer = time.AfterFunc(d, func() { g.onTimer(gen, reason) })
+}
+
+func (g *connGuard) stopTimerLocked() {
+	g.timerGen++
+	if g.timer != nil {
+		g.timer.Stop()
+		g.timer = nil
+	}
+}
+
+func (g *connGuard) onTimer(gen uint64, reason string) {
+	g.mu.Lock()
+	if g.closed || g.timerGen != gen || g.inFlight > 0 || (reason == closeReasonShutdown && g.transfers > 0) {
+		g.mu.Unlock()
+		return
+	}
+	closer, log, ok := g.markClosedLocked(reason)
+	g.mu.Unlock()
+	if ok {
+		g.finishClose(closer, log, reason)
+	}
+}
+
+func (g *connGuard) markClosedLocked(reason string) (io.Closer, *slog.Logger, bool) {
+	g.closed = true
+	g.stopTimerLocked()
+	if reason == closeReasonIdle {
+		g.idleTimed = true
+	}
+	return g.closer, g.log, true
+}
+
+func (g *connGuard) finishClose(closer io.Closer, log *slog.Logger, reason string) {
+	if log != nil {
+		switch reason {
+		case closeReasonIdle:
+			log.Info("closing idle session", "timeout", g.idleTimeout.String())
+		case closeReasonShutdown:
+			log.Info("closing idle session for shutdown")
+		}
+	}
+	if closer != nil {
+		closer.Close()
+	}
+}
+
+// handleRequests drains global or channel SSH requests, answering OpenSSH
+// keepalive probes and refreshing the session's idle timer on each one.
+func handleRequests(reqs <-chan *ssh.Request, sess *session) {
+	for req := range reqs {
+		ok := req.Type == "keepalive@openssh.com"
+		if ok {
+			sess.touch()
+		}
+		if req.WantReply {
+			req.Reply(ok, nil)
+		}
+	}
+}
+
+// sessionChannel wraps the SFTP SSH channel to refresh the idle timer on
+// packet I/O and cancel the session context on EOF or read error (including an
+// SSH half-close via CloseWrite / closing only the SFTP client).
+type sessionChannel struct {
+	io.ReadWriteCloser
+	cancel context.CancelFunc
+	sess   *session
+}
+
+func (c sessionChannel) Read(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Read(p)
+	if n > 0 {
+		c.sess.touch()
+	}
+	if err != nil {
+		c.cancel()
+	}
+	return n, err
+}
+
+func (c sessionChannel) Write(p []byte) (int, error) {
+	n, err := c.ReadWriteCloser.Write(p)
+	if n > 0 {
+		c.sess.touch()
+	}
+	return n, err
+}

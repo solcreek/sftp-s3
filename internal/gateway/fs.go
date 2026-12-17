@@ -62,6 +62,8 @@ func isRoot(p string) bool { return path.Clean("/"+p) == "/" }
 // completed or aborted the multipart upload: when the handle is closed, or
 // the client goes away. An upload refused at once is logged then.
 func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
+	u.sess.beginOp()
+	defer u.sess.endOp()
 	key := u.key(r.Filepath)
 	start := time.Now()
 	if isRoot(r.Filepath) {
@@ -105,7 +107,10 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		_, err := up.Upload(context.Background(), in)
 		return err
 	})
+	w.sess = u.sess
+	u.sess.beginTransfer()
 	w.finish = func(n int64, err error) {
+		u.sess.endTransfer()
 		u.sess.bytesIn.Add(n)
 		u.sess.transfer(evUpload, u.bucket, key, n, start, err)
 	}
@@ -117,6 +122,8 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 // Fileread opens a download. Its download event is logged when the handle
 // is closed, or at once when the file cannot be opened.
 func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
+	u.sess.beginOp()
+	defer u.sess.endOp()
 	key := u.key(r.Filepath)
 	start := time.Now()
 	if isRoot(r.Filepath) {
@@ -139,16 +146,22 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	if head.ContentLength != nil {
 		size = *head.ContentLength
 	}
-	return newS3Reader(u.ctx, u.client, u.bucket, key, size, etag, func(n int64, err error) {
+	rd := newS3Reader(u.ctx, u.client, u.bucket, key, size, etag, func(n int64, err error) {
+		u.sess.endTransfer()
 		u.sess.bytesOut.Add(n)
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
-	}), nil
+	})
+	rd.sess = u.sess
+	u.sess.beginTransfer()
+	return rd, nil
 }
 
 // ---------- commands ----------
 
 // Filecmd runs a command and logs it as one audit event.
 func (u *userFS) Filecmd(r *sftp.Request) error {
+	u.sess.beginOp()
+	defer u.sess.endOp()
 	err := u.filecmd(r)
 	u.logCmd(r, err)
 	return err
@@ -274,6 +287,8 @@ func (u *userFS) retype(ctx context.Context, in *s3.CopyObjectInput, src, dst st
 // ---------- listing / stat ----------
 
 func (u *userFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
+	u.sess.beginOp()
+	defer u.sess.endOp()
 	ctx := r.Context()
 	switch r.Method {
 	case "List":

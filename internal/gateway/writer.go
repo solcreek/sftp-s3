@@ -27,6 +27,7 @@ type streamWriter struct {
 	// finish, if set, is called once the upload has ended, with the bytes
 	// streamed to it and Close's error.
 	finish func(n int64, err error)
+	sess   *session
 }
 
 func newStreamWriter(max int64, upload func(io.Reader) error) *streamWriter {
@@ -41,6 +42,8 @@ func newStreamWriter(max int64, upload func(io.Reader) error) *streamWriter {
 }
 
 func (w *streamWriter) WriteAt(p []byte, off int64) (int, error) {
+	w.sess.beginOp()
+	defer w.sess.endOp()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.failed != nil {
@@ -97,6 +100,8 @@ func (w *streamWriter) emit(p []byte) error {
 // Close ends the stream and waits for the upload. pkg/sftp reports its error
 // as the result of SSH_FXP_CLOSE, so a failed upload is never silently "ok".
 func (w *streamWriter) Close() error {
+	w.sess.beginOp()
+	defer w.sess.endOp()
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()

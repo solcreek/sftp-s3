@@ -523,7 +523,7 @@ func TestWriteMetricsReportsWriteErrors(t *testing.T) {
 }
 
 // Serving is false before Serve and once the listener closes, while open
-// sessions still drain.
+// transfers still drain.
 func TestServing(t *testing.T) {
 	e := newEnv(t)
 	idle, err := New(e.srv.cfg)
@@ -538,6 +538,10 @@ func TestServing(t *testing.T) {
 	if !e.srv.Serving() {
 		t.Fatal("not Serving while accepting")
 	}
+	f, err := c.Create("draining.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
 	e.ln.Close() // shutdown begins
 	deadline := time.Now().Add(5 * time.Second)
 	for e.srv.Serving() {
@@ -546,8 +550,11 @@ func TestServing(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if _, err := c.Getwd(); err != nil {
-		t.Fatalf("open session broke while draining: %v", err)
+	if _, err := f.Write([]byte("drained")); err != nil {
+		t.Fatalf("active upload broke while draining: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close active upload while draining: %v", err)
 	}
 	c.Close()
 	conn.Close()
