@@ -591,6 +591,320 @@ func TestShutdownWaitsForActiveTransfers(t *testing.T) {
 	}
 }
 
+func TestShutdownRejectsNewTransfersWhileDraining(t *testing.T) {
+	e := newEnv(t, func(c *Config) {
+		c.IdleTimeout = time.Hour
+		c.drainGrace = 50 * time.Millisecond
+	})
+	e.put("alice/existing.bin", []byte("existing"))
+	c := e.sftp("alice")
+
+	// Keep the session alive with one pre-existing active upload.
+	fUp, err := c.Create("active.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for e.srv.Serving() {
+		if time.Now().After(deadline) {
+			t.Fatal("server did not enter draining")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if f, err := c.Create("new.bin"); err == nil {
+		f.Close()
+		t.Fatal("Create succeeded while server was draining")
+	}
+	if f, err := c.Open("existing.bin"); err == nil {
+		f.Close()
+		t.Fatal("Open succeeded while server was draining")
+	}
+	if _, ok := e.object("alice/new.bin"); ok {
+		t.Fatal("rejected upload left an object in S3")
+	}
+
+	if _, err := fUp.Write([]byte("ok")); err != nil {
+		t.Fatalf("pre-existing upload write failed during drain: %v", err)
+	}
+	if err := fUp.Close(); err != nil {
+		t.Fatalf("pre-existing upload close failed during drain: %v", err)
+	}
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not complete after active upload closed")
+	}
+}
+
+func TestShutdownBoundsDrainGraceDespiteRepeatedStats(t *testing.T) {
+	e := newEnv(t, func(c *Config) {
+		c.IdleTimeout = time.Hour
+		c.drainGrace = 80 * time.Millisecond
+	})
+	c := e.sftp("alice")
+
+	// Start and close an upload after draining begins so drainGrace is armed.
+	f, err := c.Create("done.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for e.srv.Serving() {
+		if time.Now().After(deadline) {
+			t.Fatal("server did not enter draining")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Polling Stat rapidly must NOT keep extending the grace window or Serve.
+	statErr := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := c.Stat("/"); err != nil {
+				statErr <- err
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("repeated Stat calls kept shutdown waiting indefinitely")
+	}
+	select {
+	case <-statErr:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client Stat loop was not terminated")
+	}
+}
+
+func TestShutdownCancelsStalledMetadataOp(t *testing.T) {
+	backend := s3mem.New()
+	if err := backend.CreateBucket(testBucket); err != nil {
+		t.Fatal(err)
+	}
+	handler := gofakes3.New(backend).Server()
+	var blockList atomic.Bool
+	inList := make(chan struct{}, 1)
+	listCanceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockList.Load() && r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			select {
+			case inList <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case listCanceled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := s3.New(s3.Options{
+		Region:       "us-east-1",
+		BaseEndpoint: aws.String(srv.URL),
+		UsePathStyle: true,
+		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
+	})
+	e := newEnv(t, func(c *Config) {
+		c.Client = client
+		c.Bucket = testBucket
+		c.Prefix = ""
+		c.IdleTimeout = time.Hour
+		c.drainGrace = 80 * time.Millisecond
+	})
+	c := e.sftp("alice")
+	blockList.Store(true)
+
+	readDirErr := make(chan error, 1)
+	go func() {
+		_, err := c.ReadDir("/")
+		readDirErr <- err
+	}()
+
+	select {
+	case <-inList:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadDir did not reach S3 ListObjectsV2")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-listCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled metadata S3 call was not canceled on shutdown")
+	}
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown hung on stalled metadata handler")
+	}
+	if err := <-readDirErr; err == nil {
+		t.Fatal("stalled ReadDir unexpectedly succeeded")
+	}
+}
+
+func TestShutdownPreservesGraceAfterRecentTransferClose(t *testing.T) {
+	nc := &mockCloser{}
+	sc := &mockCloser{}
+	g := newConnGuard(nc, time.Minute, 60*time.Millisecond)
+	if !g.activate(sc, slog.Default()) {
+		t.Fatal("activate failed")
+	}
+
+	// Drain arriving right after an SFTP handler (e.g. streamWriter.Close)
+	// returned must grant the remaining grace window for the final reply.
+	g.beginOp()
+	g.endOp()
+	g.drain()
+	if sc.closed.Load() != 0 {
+		t.Fatal("drain closed connection immediately after op ended, bypassing reply grace")
+	}
+	deadline := time.Now().Add(time.Second)
+	for sc.closed.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("remaining reply grace did not close connection")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Drain arriving well after lastOpEnd closes immediately.
+	nc2 := &mockCloser{}
+	sc2 := &mockCloser{}
+	g2 := newConnGuard(nc2, time.Minute, 20*time.Millisecond)
+	if !g2.activate(sc2, slog.Default()) {
+		t.Fatal("activate g2 failed")
+	}
+	g2.beginOp()
+	g2.endOp()
+	g2.mu.Lock()
+	g2.lastOpEnd = time.Now().Add(-time.Second)
+	g2.mu.Unlock()
+	g2.drain()
+	if sc2.closed.Load() != 1 {
+		t.Fatalf("stale lastOpEnd did not close immediately (closed=%d)", sc2.closed.Load())
+	}
+}
+
+type mockChannel struct {
+	mockCloser
+	writeFn func([]byte) (int, error)
+}
+
+func (m *mockChannel) Read([]byte) (int, error) { return 0, io.EOF }
+func (m *mockChannel) Write(p []byte) (int, error) {
+	if m.writeFn != nil {
+		return m.writeFn(p)
+	}
+	return len(p), nil
+}
+
+func TestSessionChannelChunkedWriteRefreshesIdle(t *testing.T) {
+	// 1. Slow incremental receiver making steady progress outlives IdleTimeout.
+	slowCh := &mockChannel{
+		writeFn: func(p []byte) (int, error) {
+			if len(p) > maxChannelWriteChunk {
+				t.Fatalf("write chunk = %d, want <= %d", len(p), maxChannelWriteChunk)
+			}
+			time.Sleep(40 * time.Millisecond)
+			return len(p), nil
+		},
+	}
+	g := newConnGuard(slowCh, 100*time.Millisecond, time.Second)
+	if !g.activate(slowCh, slog.Default()) {
+		t.Fatal("activate failed")
+	}
+	sess := newSession(slog.Default(), &metrics{}, g)
+	sc := sessionChannel{ReadWriteCloser: slowCh, cancel: func() {}, sess: sess}
+
+	payload := make([]byte, 4*maxChannelWriteChunk)
+	if n, err := sc.Write(payload); err != nil || n != len(payload) {
+		t.Fatalf("chunked Write = %d, %v; want %d, nil", n, err, len(payload))
+	}
+	if slowCh.closed.Load() != 0 {
+		t.Fatal("idle timeout closed actively progressing chunked write")
+	}
+	g.stop()
+
+	// 2. Empty write, short write without error, and underlying write error.
+	if n, err := (sessionChannel{ReadWriteCloser: &mockChannel{}}).Write(nil); err != nil || n != 0 {
+		t.Fatalf("empty Write = %d, %v", n, err)
+	}
+	shortCh := sessionChannel{ReadWriteCloser: &mockChannel{
+		writeFn: func(p []byte) (int, error) { return len(p) - 1, nil },
+	}}
+	if _, err := shortCh.Write(make([]byte, 10)); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("short Write err = %v, want ErrShortWrite", err)
+	}
+	wantErr := errors.New("write failed")
+	errCh := sessionChannel{ReadWriteCloser: &mockChannel{
+		writeFn: func([]byte) (int, error) { return 0, wantErr },
+	}}
+	if _, err := errCh.Write(make([]byte, 10)); !errors.Is(err, wantErr) {
+		t.Fatalf("error Write err = %v, want %v", err, wantErr)
+	}
+
+	// 3. Stalled write (no incremental progress) still times out cleanly.
+	unblock := make(chan struct{})
+	stalledCh := &mockChannel{
+		writeFn: func([]byte) (int, error) {
+			<-unblock
+			return 0, io.ErrClosedPipe
+		},
+	}
+	gStall := newConnGuard(stalledCh, 80*time.Millisecond, time.Second)
+	if !gStall.activate(stalledCh, slog.Default()) {
+		t.Fatal("activate stalled failed")
+	}
+	sessStall := newSession(slog.Default(), &metrics{}, gStall)
+	scStall := sessionChannel{ReadWriteCloser: stalledCh, cancel: func() {}, sess: sessStall}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := scStall.Write(make([]byte, 100))
+		writeDone <- err
+	}()
+	deadline := time.Now().Add(time.Second)
+	for stalledCh.closed.Load() == 0 {
+		if time.Now().After(deadline) {
+			close(unblock)
+			t.Fatal("stalled channel write was not closed by idle timeout")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(unblock)
+	if err := <-writeDone; !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("stalled Write err = %v, want ErrClosedPipe", err)
+	}
+}
+
 type mockCloser struct {
 	closed atomic.Int32
 }
@@ -601,13 +915,18 @@ func (m *mockCloser) Close() error {
 }
 
 func TestConnGuardEdgeCases(t *testing.T) {
-	// 1. Nil session receiver helpers are safe no-ops.
+	// 1. Nil session receiver helpers are safe no-ops; opCtx falls back when ctx is nil.
 	var nilSess *session
 	nilSess.touch()
 	nilSess.beginOp()
 	nilSess.endOp()
-	nilSess.beginTransfer()
+	if !nilSess.beginTransfer() {
+		t.Fatal("nil session beginTransfer returned false")
+	}
 	nilSess.endTransfer()
+	if (&userFS{}).opCtx(&sftp.Request{}) == nil {
+		t.Fatal("opCtx with nil session ctx returned nil")
+	}
 
 	// 2. Register fails once Server is draining.
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
@@ -651,7 +970,8 @@ func TestConnGuardEdgeCases(t *testing.T) {
 		t.Fatalf("sc2 closed %d times, want 0", sc2.closed.Load())
 	}
 
-	// 5. Stale timerGen in onTimer is ignored; touch while closed or !loggedIn is a no-op.
+	// 5. onTimer ignores stale generations, idle fires with inFlight > 0, and
+	// shutdown fires with transfers > 0.
 	sc3 := &mockCloser{}
 	g3 := newConnGuard(nc, 50*time.Millisecond, time.Second)
 	g3.touch() // !loggedIn -> no-op
@@ -659,12 +979,31 @@ func TestConnGuardEdgeCases(t *testing.T) {
 		t.Fatal("activate failed")
 	}
 	g3.onTimer(999999, closeReasonIdle) // stale generation
+	g3.mu.Lock()
+	gen := g3.timerGen
+	g3.inFlight = 1
+	g3.mu.Unlock()
+	g3.onTimer(gen, closeReasonIdle)
+	g3.mu.Lock()
+	g3.inFlight = 0
+	g3.transfers = 1
+	gen = g3.timerGen
+	g3.mu.Unlock()
+	g3.onTimer(gen, closeReasonShutdown)
 	if sc3.closed.Load() != 0 {
-		t.Fatal("stale timer generation closed the connection")
+		t.Fatal("timer closed connection despite guard conditions")
+	}
+	if !g3.beginTransfer() {
+		t.Fatal("beginTransfer failed while open and not draining")
+	}
+	g3.stop()
+	if g3.beginTransfer() {
+		t.Fatal("beginTransfer succeeded after stop")
 	}
 
 	// 6. idleTimeout < drainGrace clamps shutdown grace to idleTimeout,
-	// and touch while draining with 0 transfers does not extend shutdown.
+	// armDrainGraceLocked is idempotent, and repeated touch/beginOp/endOp
+	// while drainArmed do not disarm or extend shutdown.
 	g4 := newConnGuard(nc, 30*time.Millisecond, time.Second)
 	sc4 := &mockCloser{}
 	if !g4.activate(sc4, slog.Default()) {
@@ -675,7 +1014,11 @@ func TestConnGuardEdgeCases(t *testing.T) {
 	g4.draining = true
 	g4.mu.Unlock()
 	g4.endOp() // arms shutdown timer clamped to 30ms (not 1s)
-	g4.touch() // must NOT disarm or extend the 30ms shutdown timer
+	g4.mu.Lock()
+	g4.armDrainGraceLocked(time.Second) // idempotent once drainArmed
+	g4.mu.Unlock()
+	g4.touch()   // must NOT disarm or extend the 30ms shutdown timer
+	g4.beginOp() // must NOT disarm the armed shutdown timer
 	deadline := time.Now().Add(400 * time.Millisecond)
 	for sc4.closed.Load() == 0 {
 		if time.Now().After(deadline) {

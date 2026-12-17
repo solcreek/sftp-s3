@@ -85,7 +85,9 @@ result of a real failure:
   `keepalive@openssh.com` requests (global or channel) are answered and
   refresh the timer. On `SIGTERM`, idle connections are closed immediately
   while sessions with active file transfers stay open until they finish,
-  followed by a short grace window for final SFTP replies.
+  followed by a bounded grace window for final SFTP replies; new uploads and
+  downloads are rejected once drain begins, and repeated metadata requests
+  cannot extend the grace window.
 - Connections are capped (`SFTP_MAX_CONNECTIONS`). Excess ones are closed
   at once; the warning is logged at most every 10 s.
 - Connections that close before the handshake (load balancer health checks)

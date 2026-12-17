@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	defaultIdleTimeout = 15 * time.Minute
-	defaultDrainGrace  = time.Second
+	defaultIdleTimeout   = 15 * time.Minute
+	defaultDrainGrace    = time.Second
+	maxChannelWriteChunk = 16 << 10
 
 	closeReasonIdle     = "idle_timeout"
 	closeReasonShutdown = "shutdown"
@@ -24,17 +25,19 @@ type connGuard struct {
 	idleTimeout time.Duration // <= 0 means off
 	drainGrace  time.Duration
 
-	mu        sync.Mutex
-	closer    io.Closer
-	log       *slog.Logger
-	loggedIn  bool
-	transfers int
-	inFlight  int
-	draining  bool
-	closed    bool
-	idleTimed bool // true only when closed by idle timeout (for session_end reason)
-	timer     *time.Timer
-	timerGen  uint64
+	mu         sync.Mutex
+	closer     io.Closer
+	log        *slog.Logger
+	loggedIn   bool
+	transfers  int
+	inFlight   int
+	lastOpEnd  time.Time
+	draining   bool
+	drainArmed bool
+	closed     bool
+	idleTimed  bool // true only when closed by idle timeout (for session_end reason)
+	timer      *time.Timer
+	timerGen   uint64
 }
 
 func newConnGuard(nc io.Closer, idleTimeout, drainGrace time.Duration) *connGuard {
@@ -90,12 +93,7 @@ func (g *connGuard) idleTimedOut() bool {
 // touch refreshes the idle timer for an active logged-in session.
 func (g *connGuard) touch() {
 	g.mu.Lock()
-	if g.closed || !g.loggedIn || g.inFlight > 0 {
-		g.mu.Unlock()
-		return
-	}
-	if g.draining && g.transfers == 0 {
-		// Never let SSH keepalives or response flushes extend drainGrace.
+	if g.closed || !g.loggedIn || g.inFlight > 0 || g.drainArmed {
 		g.mu.Unlock()
 		return
 	}
@@ -106,11 +104,12 @@ func (g *connGuard) touch() {
 }
 
 // beginOp pauses the idle timer while an SFTP handler is running so slow S3
-// calls do not cause the connection to time out mid-request.
+// calls do not cause the connection to time out mid-request. Once the fixed
+// shutdown grace timer is armed, handlers can no longer cancel or extend it.
 func (g *connGuard) beginOp() {
 	g.mu.Lock()
 	g.inFlight++
-	if !g.closed {
+	if !g.closed && !g.drainArmed {
 		g.stopTimerLocked()
 	}
 	g.mu.Unlock()
@@ -119,16 +118,15 @@ func (g *connGuard) beginOp() {
 func (g *connGuard) endOp() {
 	g.mu.Lock()
 	g.inFlight--
-	if g.closed || !g.loggedIn || g.inFlight > 0 {
+	if g.inFlight == 0 {
+		g.lastOpEnd = time.Now()
+	}
+	if g.closed || !g.loggedIn || g.inFlight > 0 || g.drainArmed {
 		g.mu.Unlock()
 		return
 	}
 	if g.draining && g.transfers == 0 {
-		d := g.drainGrace
-		if g.idleTimeout > 0 && g.idleTimeout < d {
-			d = g.idleTimeout
-		}
-		g.armTimerLocked(d, closeReasonShutdown)
+		g.armDrainGraceLocked(g.drainGrace)
 		g.mu.Unlock()
 		return
 	}
@@ -138,33 +136,64 @@ func (g *connGuard) endOp() {
 	g.mu.Unlock()
 }
 
-func (g *connGuard) beginTransfer() {
+func (g *connGuard) beginTransfer() bool {
 	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.draining || g.closed {
+		return false
+	}
 	g.transfers++
-	g.mu.Unlock()
+	return true
 }
 
 func (g *connGuard) endTransfer() {
 	g.mu.Lock()
 	g.transfers--
+	if !g.closed && g.loggedIn && g.draining && g.transfers == 0 {
+		g.armDrainGraceLocked(g.drainGrace)
+	}
 	g.mu.Unlock()
 }
 
 // drain starts graceful shutdown on this connection: idle connections (no
-// active transfers and no in-flight SFTP handlers) are closed immediately, while
-// active transfers are allowed to finish before drainGrace closes them.
+// active transfers) are closed immediately unless an SFTP handler is still
+// in flight or just finished, in which case a fixed grace window lets any
+// final reply go out before closing.
 func (g *connGuard) drain() {
 	g.mu.Lock()
 	g.draining = true
-	if g.closed || g.transfers > 0 || g.inFlight > 0 {
+	if g.closed || g.transfers > 0 {
 		g.mu.Unlock()
 		return
+	}
+	if g.inFlight > 0 {
+		g.armDrainGraceLocked(g.drainGrace)
+		g.mu.Unlock()
+		return
+	}
+	if !g.lastOpEnd.IsZero() {
+		if rem := g.drainGrace - time.Since(g.lastOpEnd); rem > 0 {
+			g.armDrainGraceLocked(rem)
+			g.mu.Unlock()
+			return
+		}
 	}
 	closer, log, ok := g.markClosedLocked(closeReasonShutdown)
 	g.mu.Unlock()
 	if ok {
 		g.finishClose(closer, log, closeReasonShutdown)
 	}
+}
+
+func (g *connGuard) armDrainGraceLocked(d time.Duration) {
+	if g.drainArmed {
+		return
+	}
+	g.drainArmed = true
+	if g.idleTimeout > 0 && g.idleTimeout < d {
+		d = g.idleTimeout
+	}
+	g.armTimerLocked(d, closeReasonShutdown)
 }
 
 func (g *connGuard) armTimerLocked(d time.Duration, reason string) {
@@ -184,7 +213,15 @@ func (g *connGuard) stopTimerLocked() {
 
 func (g *connGuard) onTimer(gen uint64, reason string) {
 	g.mu.Lock()
-	if g.closed || g.timerGen != gen || g.inFlight > 0 || (reason == closeReasonShutdown && g.transfers > 0) {
+	if g.closed || g.timerGen != gen {
+		g.mu.Unlock()
+		return
+	}
+	if reason == closeReasonIdle && g.inFlight > 0 {
+		g.mu.Unlock()
+		return
+	}
+	if reason == closeReasonShutdown && g.transfers > 0 {
 		g.mu.Unlock()
 		return
 	}
@@ -253,9 +290,24 @@ func (c sessionChannel) Read(p []byte) (int, error) {
 }
 
 func (c sessionChannel) Write(p []byte) (int, error) {
-	n, err := c.ReadWriteCloser.Write(p)
-	if n > 0 {
-		c.sess.touch()
+	if len(p) == 0 {
+		return c.ReadWriteCloser.Write(p)
 	}
-	return n, err
+	var total int
+	for len(p) > 0 {
+		chunk := p[:min(len(p), maxChannelWriteChunk)]
+		n, err := c.ReadWriteCloser.Write(chunk)
+		total += n
+		if n > 0 {
+			c.sess.touch()
+		}
+		if err != nil {
+			return total, err
+		}
+		if n < len(chunk) {
+			return total, io.ErrShortWrite
+		}
+		p = p[n:]
+	}
+	return total, nil
 }
