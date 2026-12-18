@@ -73,10 +73,10 @@ func TestKeyStaysUnderRoot(t *testing.T) {
 	}
 }
 
-// gofakes3 merges the source's headers into a REPLACE copy, so only the
-// request retype builds shows whether a real store would keep them.
+// gofakes3 merges the source's headers into a REPLACE copy, so checking the
+// inputs applyRetype and multipartCreateInput build shows what a real store keeps.
 func TestRetypeCarriesHeadersOver(t *testing.T) {
-	head := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	headSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Type", "application/octet-stream")
 		h.Set("X-Amz-Meta-Owner", "alice")
@@ -87,18 +87,21 @@ func TestRetypeCarriesHeadersOver(t *testing.T) {
 		h.Set("Expires", "Tue, 01 Jan 2030 00:00:00 GMT")
 		h.Set("X-Amz-Website-Redirect-Location", "/elsewhere")
 	}))
-	t.Cleanup(head.Close)
-	u := &userFS{bucket: "b", client: s3.New(s3.Options{
+	t.Cleanup(headSrv.Close)
+	client := s3.New(s3.Options{
 		Region:       "us-east-1",
-		BaseEndpoint: aws.String(head.URL),
+		BaseEndpoint: aws.String(headSrv.URL),
 		UsePathStyle: true,
 		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
-	})}
+	})
 
-	in := &s3.CopyObjectInput{}
-	if err := u.retype(context.Background(), in, "page.html.filepart", "page.html"); err != nil {
+	head, err := client.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: aws.String("b"), Key: aws.String("page.html.filepart")})
+	if err != nil {
 		t.Fatal(err)
 	}
+
+	in := &s3.CopyObjectInput{}
+	applyRetype(in, head, "page.html")
 	if in.MetadataDirective != types.MetadataDirectiveReplace || aws.ToString(in.ContentType) != "text/html; charset=utf-8" {
 		t.Fatalf("directive %q, type %q; want REPLACE, text/html", in.MetadataDirective, aws.ToString(in.ContentType))
 	}
@@ -122,7 +125,25 @@ func TestRetypeCarriesHeadersOver(t *testing.T) {
 	}
 
 	plain := &s3.CopyObjectInput{}
-	if err := u.retype(context.Background(), plain, "a.filepart", "a.unknownext"); err != nil || plain.MetadataDirective != "" {
-		t.Fatalf("unknown extension: directive %q, err %v; want a plain copy", plain.MetadataDirective, err)
+	applyRetype(plain, head, "a.unknownext")
+	if plain.MetadataDirective != "" {
+		t.Fatalf("unknown extension: directive %q; want a plain copy", plain.MetadataDirective)
+	}
+
+	mpKnown := multipartCreateInput("b", "page.html", head)
+	if aws.ToString(mpKnown.ContentType) != "text/html; charset=utf-8" ||
+		mpKnown.Metadata["owner"] != "alice" ||
+		aws.ToString(mpKnown.CacheControl) != "no-cache" ||
+		aws.ToString(mpKnown.ContentDisposition) != "inline" ||
+		aws.ToString(mpKnown.ContentEncoding) != "gzip" ||
+		aws.ToString(mpKnown.ContentLanguage) != "en" ||
+		aws.ToString(mpKnown.WebsiteRedirectLocation) != "/elsewhere" ||
+		mpKnown.Expires == nil || !mpKnown.Expires.Equal(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("multipartCreateInput known ext did not carry headers/type: %+v", mpKnown)
+	}
+
+	mpUnknown := multipartCreateInput("b", "a.unknownext", head)
+	if aws.ToString(mpUnknown.ContentType) != "application/octet-stream" {
+		t.Fatalf("multipartCreateInput unknown ext ContentType = %q, want application/octet-stream", aws.ToString(mpUnknown.ContentType))
 	}
 }

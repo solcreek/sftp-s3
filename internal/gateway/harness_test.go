@@ -1,14 +1,19 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -203,6 +208,10 @@ func memoryStore(t *testing.T) (*s3.Client, string, *headerLog) {
 			seen.names[n] = true
 		}
 		seen.mu.Unlock()
+		if isUploadPartCopy(r) {
+			serveUploadPartCopy(w, r, backend, handler)
+			return
+		}
 		handler.ServeHTTP(w, r)
 	}))
 	t.Cleanup(fake.Close)
@@ -212,6 +221,70 @@ func memoryStore(t *testing.T) (*s3.Client, string, *headerLog) {
 		UsePathStyle: true,
 		Credentials:  credentials.NewStaticCredentialsProvider("test", "test", ""),
 	}), testBucket, seen
+}
+
+func isUploadPartCopy(r *http.Request) bool {
+	return r.Method == http.MethodPut &&
+		r.URL.Query().Get("uploadId") != "" &&
+		r.URL.Query().Get("partNumber") != "" &&
+		r.Header.Get("X-Amz-Copy-Source") != ""
+}
+
+// serveUploadPartCopy shims S3 UploadPartCopy for gofakes3@v1.4.0, which does
+// not implement it natively. Real S3-compatible stores handle it directly.
+func serveUploadPartCopy(w http.ResponseWriter, r *http.Request, backend *s3mem.Backend, handler http.Handler) {
+	rawSource := strings.TrimPrefix(r.Header.Get("X-Amz-Copy-Source"), "/")
+	rawBucket, rawKey, ok := strings.Cut(rawSource, "/")
+	if !ok {
+		http.Error(w, "invalid copy source", http.StatusBadRequest)
+		return
+	}
+	srcBucket, _ := url.PathUnescape(rawBucket)
+	srcKey, _ := url.PathUnescape(rawKey)
+	obj, err := backend.GetObject(srcBucket, srcKey, nil)
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	defer obj.Contents.Close()
+	if ifMatch := r.Header.Get("X-Amz-Copy-Source-If-Match"); ifMatch != "" && unquoteETag(ifMatch) != hex.EncodeToString(obj.Hash) {
+		http.Error(w, "precondition failed", http.StatusPreconditionFailed)
+		return
+	}
+	body, err := io.ReadAll(obj.Contents)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if rng := r.Header.Get("X-Amz-Copy-Source-Range"); rng != "" {
+		var start, end int
+		if _, err := fmt.Sscanf(rng, "bytes=%d-%d", &start, &end); err != nil || start < 0 || end < start || end >= len(body) {
+			http.Error(w, "invalid copy range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		body = body[start : end+1]
+	}
+
+	r2 := r.Clone(r.Context())
+	r2.Header = r.Header.Clone()
+	r2.Header.Del("X-Amz-Copy-Source")
+	r2.Header.Del("X-Amz-Copy-Source-Range")
+	r2.Header.Del("X-Amz-Copy-Source-If-Match")
+	r2.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	r2.Body = io.NopCloser(bytes.NewReader(body))
+	r2.ContentLength = int64(len(body))
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, r2)
+	if rec.Code != http.StatusOK {
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+		return
+	}
+	var esc bytes.Buffer
+	_ = xml.EscapeText(&esc, []byte(rec.Header().Get("ETag")))
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CopyPartResult><ETag>%s</ETag></CopyPartResult>`, esc.String())
 }
 
 // runID keeps concurrent conformance runs against one bucket apart.
