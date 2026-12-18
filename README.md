@@ -106,7 +106,7 @@ a JSON file that can place each user anywhere:
 ```json
 {"users": [
   {"username": "alice", "password_hash": "$2a$10$...", "bucket": "alice-uploads", "prefix": ""},
-  {"username": "bob", "public_keys": ["ssh-ed25519 AAAA... bob@laptop"], "prefix": "partners/bob/"},
+  {"username": "bob", "public_keys": ["ssh-ed25519 AAAA... bob@laptop"], "prefix": "partners/bob/", "permissions": ["read"]},
   {"username": "carol", "password_hash": "$2a$10$..."}
 ]}
 ```
@@ -114,6 +114,13 @@ a JSON file that can place each user anywhere:
 - `bucket` defaults to `S3_BUCKET`.
 - An absent `prefix` keeps the usual `<S3_PREFIX><user>/`. `""` is the
   bucket root. Any other value ends in `/`.
+- `permissions` lists allowed operations (`"read"`, `"write"`, `"delete"`);
+  omitted means full access, and an empty list `[]` is rejected.
+  - `read`: list directories, stat paths, and download files.
+  - `write`: upload new files, create directories (`mkdir`), and ignore-on-write
+    `setstat` attributes.
+  - `delete`: remove files (`rm`) and empty directories (`rmdir`); together
+    with `write`, allows overwriting existing files and renaming.
 - `public_keys` lists authorized_keys lines; `password_hash` is a bcrypt
   hash. Plaintext passwords are not accepted in this format.
 - Unknown fields are errors, so a typo cannot silently change where a user
@@ -254,22 +261,24 @@ operation logs exactly one event. Every event also has:
 | `mkdir`, `rmdir` | | `bucket`, `key` (the `dir/` marker), `result`, `error` |
 | `remove`, `setstat` | | `bucket`, `key`, `result`, `error` |
 | `rename` | | `bucket`, `from`, `to` (keys), `result`, `error` |
+| `list`, `stat` | denied by per-user `permissions` only | `bucket`, `key`, `result` (`failed`), `error` |
 | `session_end` | a logged-in connection closed, after its open files | `duration_ms`, `bytes_in`, `bytes_out` (upload and download payload bytes of the session), `reason` (`idle_timeout`, present only when closed by `SFTP_IDLE_TIMEOUT`) |
 
 `result` is `ok` or `failed`; `error`, present only when failed, is the
 error's text (from S3, the SFTP stream or the server, never a credential).
-An upload or download refused at open (a missing file, the root directory)
-logs `failed` at once with `bytes` 0. A failed upload's `bytes` counts what
-was received from the client before it failed; an aborted upload leaves
-nothing in S3.
+An upload or download refused at open (a missing file, permission denied, the
+root directory) logs `failed` at once with `bytes` 0. A failed upload's `bytes`
+counts what was received from the client before it failed; an aborted upload
+leaves nothing in S3.
 
 A client offering several keys logs one `login_failed` for the connection,
 not one per key, just as [bans](#failed-login-bans) count it. Connections
 refused before the SSH handshake because their client is banned, and
 connections that never try to log in (health checks), are not audit
-events. Listings and stats are not logged. Passwords, password hashes,
-private keys and S3 credentials are not logged, with the same caveat as
-sshd: a password typed into the user name field is logged as a user name.
+events. Allowed listings and stats are not logged; permission-denied attempts
+emit failed `list` and `stat` events. Passwords, password hashes, private keys
+and S3 credentials are not logged, with the same caveat as sshd: a password
+typed into the user name field is logged as a user name.
 
 An upload in JSON:
 
@@ -407,9 +416,12 @@ SFTP_USERS_FILE=users.json S3_REGION=... sftp-s3 -check
   A user denied only `keyboard-interactive` keeps the password, with a
   warning: sftp-s3's `keyboard-interactive` accepts nothing but that password,
   and `SFTP_KEYBOARD_INTERACTIVE=off` stops offering it to every user.
+- Root (`/`) SFTPGo permissions are mapped to `read`, `write`, and `delete`
+  (with a warning when approximated, such as `download` without `list`, or
+  `upload` without `overwrite`/`delete`). Users with no usable root permissions
+  are skipped, and per-path permission overrides are dropped with a warning.
 - Imported, with a warning, but without: virtual folders, quotas, IP
-  filters, permissions other than full access, group settings, and
-  expiration dates still in the future.
+  filters, group settings, and expiration dates still in the future.
 - Dropped without a warning: SFTPGo settings that do not affect who can
   log in, such as file patterns, upload size limits, bandwidth limits,
   `max_sessions`, hooks and the description. Settings inherited from a
