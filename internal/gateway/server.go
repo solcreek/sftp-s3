@@ -85,6 +85,7 @@ type Config struct {
 	clock         func() time.Time // for tests; nil means time.Now
 	copyThreshold int64            // max bytes for single CopyObject; 0 means 5 GiB
 	copyPartSize  int64            // part size for multipart copy; 0 means max(PartSize, 64 MiB)
+	listPageSize  int32            // MaxKeys per ListObjectsV2 page; 0 means store default (1000)
 }
 
 // limitWarnEvery throttles the "connection limit reached" log.
@@ -446,5 +447,6 @@ func (s *Server) userFS(bucket, root string, sess *session) *userFS {
 		client: s.cfg.Client, bucket: bucket, root: root, sess: sess,
 		partSize: s.cfg.PartSize, maxReorder: s.cfg.MaxReorder,
 		copyThreshold: s.cfg.copyThreshold, copyPartSize: s.cfg.copyPartSize,
+		listPageSize: s.cfg.listPageSize,
 	}
 }

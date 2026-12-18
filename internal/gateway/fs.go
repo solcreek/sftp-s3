@@ -29,6 +29,7 @@ type userFS struct {
 	maxReorder    int64
 	copyThreshold int64           // 0 means maxCopyObjectSize
 	copyPartSize  int64           // 0 means max(partSize, defaultCopyPart)
+	listPageSize  int32           // 0 means store default (1000)
 	sess          *session        // logs the operations as audit events
 	ctx           context.Context // canceled on channel EOF/half-close or disconnect
 	connCtx       context.Context // canceled only when channel/connection terminates
@@ -293,7 +294,7 @@ func (u *userFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := u.opCtx(r)
 	switch r.Method {
 	case "List":
-		return u.list(ctx, r.Filepath)
+		return u.list(ctx, r.Filepath), nil
 	case "Stat", "Lstat":
 		fi, err := u.stat(ctx, r.Filepath)
 		if err != nil {
@@ -325,44 +326,8 @@ func (u *userFS) stat(ctx context.Context, p string) (os.FileInfo, error) {
 	return nil, os.ErrNotExist
 }
 
-func (u *userFS) list(ctx context.Context, p string) (sftp.ListerAt, error) {
-	dk := u.dirKey(p)
-	if path.Clean("/"+p) == "/" {
-		dk = u.root
-	}
-	var items listerAt
-	dirs := map[string]bool{}
-	addDir := func(key string) {
-		name := path.Base(strings.TrimSuffix(key, "/"))
-		if !dirs[name] {
-			dirs[name] = true
-			items = append(items, fileInfo{name: name, dir: true})
-		}
-	}
-	pg := s3.NewListObjectsV2Paginator(u.client, &s3.ListObjectsV2Input{
-		Bucket: &u.bucket, Prefix: &dk, Delimiter: aws.String("/")})
-	for pg.HasMorePages() {
-		out, err := pg.NextPage(ctx)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		for _, cp := range out.CommonPrefixes {
-			addDir(*cp.Prefix)
-		}
-		for _, o := range out.Contents {
-			switch {
-			case *o.Key == dk:
-				// the listed directory's own marker
-			case strings.HasSuffix(*o.Key, "/"):
-				// A child's "dir/" marker. S3 and MinIO report it as a common
-				// prefix, but some S3-compatible stores return it as an object.
-				addDir(*o.Key)
-			default:
-				items = append(items, fileInfo{name: path.Base(*o.Key), size: aws.ToInt64(o.Size), mtime: aws.ToTime(o.LastModified)})
-			}
-		}
-	}
-	return items, nil
+func (u *userFS) list(ctx context.Context, p string) *s3Lister {
+	return newS3Lister(ctx, u.client, u.bucket, u.dirKey(p), u.listPageSize, u.sess)
 }
 
 // mapErr turns S3 "not found" errors into os.ErrNotExist, which pkg/sftp
