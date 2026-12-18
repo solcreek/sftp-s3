@@ -46,6 +46,13 @@ touches local disk.
   `Content-Disposition`, `Content-Encoding`, `Content-Language` and the
   S3 website redirect location. Renaming a file to the same key only
   checks that it exists.
+- **Permissions.** Optional per-user permissions (`read`, `write`, `delete`)
+  are carried on the SSH `Permissions.Extensions` from authentication into
+  `userFS`, so an open session keeps the permissions it authenticated with
+  across `SIGHUP` reloads. When `write` is granted without `delete`, uploads
+  check `HeadObject` first and pin `If-None-Match: *` on the upload to prevent
+  overwriting existing or concurrently created objects. Denied operations
+  return `SSH_FX_PERMISSION_DENIED` and emit failed audit events.
 
 ## S3-compatible stores
 

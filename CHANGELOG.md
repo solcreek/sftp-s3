@@ -6,6 +6,10 @@ break configuration.
 
 ## Unreleased
 
+- JSON users files now accept an optional `permissions` list (`read`,
+  `write`, `delete`) per user (defaulting to full access when omitted).
+  Denied SFTP operations return permission denied and emit failed audit
+  events, and `sftp-s3 import-sftpgo` maps compatible root permissions.
 - Directory listings now stream lazily one `ListObjectsV2` page at a time
   instead of buffering every page in memory before sending entries.
 - Renaming a file whose name holds characters such as `%`, `+`, `?` or
