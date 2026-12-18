@@ -248,7 +248,8 @@ func TestPropertyListingNamesEachChildOnce(t *testing.T) {
 	for run := range runs {
 		t.Run(fmt.Sprint(run), func(t *testing.T) {
 			r := runRand(seed, run)
-			e := newEnv(t)
+			pageSize := []int32{0, 1, 2, 3}[run%4]
+			e := newEnv(t, func(c *Config) { c.listPageSize = pageSize })
 			c := e.sftp("alice")
 			wantDir := map[string]bool{} // child of /d -> is a directory
 			for range 1 + r.IntN(10) {
