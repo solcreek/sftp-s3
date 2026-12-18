@@ -26,10 +26,14 @@ touches local disk.
 - **Directories** are prefixes. `mkdir` writes a zero-byte `dir/` marker so
   that empty directories show up; listing treats both common prefixes and
   markers as directories.
-- **Rename** is CopyObject plus DeleteObject, so it is limited to 5 GB.
-  WinSCP and FileZilla upload to `name.filepart` and then rename, which
-  doubles the write for big files. Turning off temporary-file upload on the
-  client avoids that.
+- **Rename** reads the source headers with `HeadObject`, then copies and
+  deletes: objects up to 5 GiB use a single `CopyObject`, while larger
+  objects use parallel multipart copy (`CreateMultipartUpload`, ranged
+  `UploadPartCopy` pinned with `CopySourceIfMatch`, and
+  `CompleteMultipartUpload`, calling `AbortMultipartUpload` on any error
+  before deleting the source). WinSCP and FileZilla upload to
+  `name.filepart` and then rename, which doubles the write for big files.
+  Turning off temporary-file upload on the client avoids that.
 - **Content-Type** is inferred from the final extension using Go's MIME
   database and the host's mappings. For example, both a direct upload to
   `index.html` and a rename from `index.html.filepart` produce `text/html`.
