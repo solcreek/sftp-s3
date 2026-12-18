@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -195,6 +194,7 @@ func (s *Server) SetUsers(users map[string]User) error {
 	if len(users) == 0 {
 		return errors.New("gateway: at least one user is required")
 	}
+	m := make(map[string]User, len(users))
 	for name, u := range users {
 		if err := u.Validate(); err != nil {
 			return fmt.Errorf("gateway: user %q: %w", name, err)
@@ -202,8 +202,10 @@ func (s *Server) SetUsers(users map[string]User) error {
 		if u.Bucket == "" && s.cfg.Bucket == "" {
 			return fmt.Errorf("gateway: user %q has no bucket, and there is no default bucket", name)
 		}
+		u.Keys = slices.Clone(u.Keys)
+		u.Permissions = slices.Clone(u.Permissions)
+		m[name] = u
 	}
-	m := maps.Clone(users) // the caller may go on to change its map
 	s.users.Store(&m)
 	return nil
 }
@@ -347,7 +349,7 @@ func (s *Server) handleConn(nc net.Conn) {
 	}
 	nc.SetDeadline(time.Time{}) // logged in: g owns the session's idle timeout now
 	sess := newSession(log, &s.metrics, g)
-	fs := s.userFS(ext[extBucket], ext[extRoot], sess)
+	fs := s.userFS(ext[extBucket], ext[extRoot], decodePerms(ext[extPerms]), sess)
 	attrs := []any{"method", method, "bucket", fs.bucket, "root", fs.root}
 	if fp != "" {
 		attrs = append(attrs, "fingerprint", fp)
@@ -442,9 +444,9 @@ func (s *Server) locate(name string, u User) (bucket, root string) {
 
 // userFS is a filesystem confined to s3://bucket/root, which logs its
 // operations as sess's.
-func (s *Server) userFS(bucket, root string, sess *session) *userFS {
+func (s *Server) userFS(bucket, root string, p perms, sess *session) *userFS {
 	return &userFS{
-		client: s.cfg.Client, bucket: bucket, root: root, sess: sess,
+		client: s.cfg.Client, bucket: bucket, root: root, perms: p, sess: sess,
 		partSize: s.cfg.PartSize, maxReorder: s.cfg.MaxReorder,
 		copyThreshold: s.cfg.copyThreshold, copyPartSize: s.cfg.copyPartSize,
 		listPageSize: s.cfg.listPageSize,
