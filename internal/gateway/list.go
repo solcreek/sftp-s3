@@ -96,7 +96,9 @@ func (l *s3Lister) ListAt(dst []os.FileInfo, off int64) (int, error) {
 				return copied, io.EOF
 			}
 			if err := l.nextPage(); err != nil {
-				return copied, err
+				// Report zero copied so pkg/sftp does not advance its directory
+				// offset over entries it discards on non-EOF errors.
+				return 0, err
 			}
 		}
 		copied += copy(dst[copied:], l.buf[curOff-l.bufOff:])
@@ -112,10 +114,6 @@ func (l *s3Lister) nextPage() error {
 	}
 	l.bufOff += int64(len(l.buf))
 	l.buf = nil
-	if len(out.CommonPrefixes) == 0 && len(out.Contents) == 0 {
-		l.done = !l.pg.HasMorePages()
-		return nil
-	}
 
 	buf := make([]os.FileInfo, 0, len(out.CommonPrefixes)+len(out.Contents))
 	var curDirs map[string]struct{}
@@ -150,7 +148,9 @@ func (l *s3Lister) nextPage() error {
 		}
 	}
 	l.buf = buf
-	l.prevDirs = curDirs
+	if len(curDirs) > 0 {
+		l.prevDirs = curDirs
+	}
 	l.done = !l.pg.HasMorePages()
 	return nil
 }

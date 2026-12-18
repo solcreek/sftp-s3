@@ -150,7 +150,19 @@ func TestListDeduplicatesDirsAcrossPageBoundaries(t *testing.T) {
   <Name>test-bucket</Name>
   <Prefix>alice/d/</Prefix>
   <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>p3b</NextContinuationToken>
+</ListBucketResult>`,
+		"p3b": `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <Prefix>alice/d/</Prefix>
+  <IsTruncated>true</IsTruncated>
   <NextContinuationToken>p4</NextContinuationToken>
+  <Contents>
+    <Key>alice/d/mid.txt</Key>
+    <LastModified>2026-01-01T00:00:02Z</LastModified>
+    <Size>3</Size>
+  </Contents>
 </ListBucketResult>`,
 		"p4": `<?xml version="1.0" encoding="UTF-8"?>
 <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
@@ -212,10 +224,11 @@ func TestListDeduplicatesDirsAcrossPageBoundaries(t *testing.T) {
 		got[fi.Name()] = fi.IsDir()
 	}
 	want := map[string]bool{
-		"a.txt": false,
-		"sub":   true,
-		"sub2":  true,
-		"z.txt": false,
+		"a.txt":   false,
+		"mid.txt": false,
+		"sub":     true,
+		"sub2":    true,
+		"z.txt":   false,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("entries = %v, want %v", got, want)
@@ -325,6 +338,46 @@ func TestListErrorMidStreamAndCancelOnClose(t *testing.T) {
 		}
 		if _, err := e.sftp("alice").ReadDir("/d"); err == nil {
 			t.Fatal("ReadDir succeeded despite HTTP 500 on page 2")
+		}
+	})
+
+	t.Run("cross_page_error_returns_zero_and_allows_retry", func(t *testing.T) {
+		backend := s3mem.New()
+		if err := backend.CreateBucket(testBucket); err != nil {
+			t.Fatal(err)
+		}
+		handler := gofakes3.New(backend).Server()
+		var listCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" && listCalls.Add(1) == 2 {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+
+		client := testS3Client(srv.URL)
+		for i := range 4 {
+			key := fmt.Sprintf("alice/d/f%d", i)
+			if _, err := client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: &[]string{testBucket}[0], Key: &key}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		u := &userFS{client: client, bucket: testBucket, root: "alice/", listPageSize: 2}
+		l, err := u.list(context.Background(), "/d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer l.Close()
+
+		dst := make([]os.FileInfo, 2)
+		if n, err := l.ListAt(dst, 1); err == nil || n != 0 {
+			t.Fatalf("failed cross-page ListAt(off=1) = (%d, %v), want (0, non-nil err)", n, err)
+		}
+		if n, err := l.ListAt(dst, 1); err != nil || n != 2 || nameOrEmpty(dst[0]) != "f1" || nameOrEmpty(dst[1]) != "f2" {
+			t.Fatalf("retry ListAt(off=1) = (%d, %v, %q, %q), want (2, nil, f1, f2)", n, err, nameOrEmpty(dst[0]), nameOrEmpty(dst[1]))
 		}
 	})
 
