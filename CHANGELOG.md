@@ -6,6 +6,8 @@ break configuration.
 
 ## Unreleased
 
+- Directory listings now stream lazily one `ListObjectsV2` page at a time
+  instead of buffering every page in memory before sending entries.
 - Renaming a file whose name holds characters such as `%`, `+`, `?` or
   non-ASCII letters (`報告.html`) works. The copy request
   named the source unencoded, so depending on the store such a rename
