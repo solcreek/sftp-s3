@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -24,14 +22,16 @@ import (
 // userFS implements the pkg/sftp request-server handlers for one user,
 // confined to keys under root.
 type userFS struct {
-	client     *s3.Client
-	bucket     string
-	root       string // "" (the bucket root) or a prefix ending in "/"
-	partSize   int64
-	maxReorder int64
-	sess       *session        // logs the operations as audit events
-	ctx        context.Context // canceled on channel EOF/half-close or disconnect
-	connCtx    context.Context // canceled only when channel/connection terminates
+	client        *s3.Client
+	bucket        string
+	root          string // "" (the bucket root) or a prefix ending in "/"
+	partSize      int64
+	maxReorder    int64
+	copyThreshold int64           // 0 means maxCopyObjectSize
+	copyPartSize  int64           // 0 means max(partSize, defaultCopyPart)
+	sess          *session        // logs the operations as audit events
+	ctx           context.Context // canceled on channel EOF/half-close or disconnect
+	connCtx       context.Context // canceled only when channel/connection terminates
 }
 
 // key maps an SFTP path ("/a/b.txt") to an S3 key ("<root>a/b.txt").
@@ -275,71 +275,14 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 		_, err = u.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &k})
 		return mapErr(err)
 	case "Rename", "PosixRename":
-		// WinSCP/FileZilla upload to "x.filepart" then rename; S3 needs copy+delete.
-		// CopyObject handles objects up to 5 GB.
 		src, dst := u.key(r.Filepath), u.key(r.Target)
 		if !u.sess.beginRename(src) {
 			return errShuttingDown
 		}
 		defer u.sess.endTransfer()
-		renameCtx := u.connContext(r)
-		if src == dst { // the copy could succeed, and the delete below would remove the file
-			_, err := u.client.HeadObject(renameCtx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
-			return mapErr(err)
-		}
-		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: aws.String(copySource(u.bucket, src))}
-		if err := u.retype(renameCtx, in, src, dst); err != nil {
-			return mapErr(err)
-		}
-		if _, err := u.client.CopyObject(renameCtx, in); err != nil {
-			return mapErr(err)
-		}
-		_, err := u.client.DeleteObject(renameCtx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &src})
-		return mapErr(err)
+		return u.rename(u.connContext(r), src, dst)
 	}
 	return sftp.ErrSSHFxOpUnsupported
-}
-
-// copySource names bucket/key for CopyObject, which takes it URL-encoded.
-// Unencoded, a key with "%", "+", "?" or non-ASCII characters names another
-// object or none, depending on the store. QueryEscape is used rather than
-// PathEscape because PathEscape leaves "+" unencoded, which S3 and gofakes3
-// decode as a space.
-func copySource(bucket, key string) string {
-	segs := strings.Split(bucket+"/"+key, "/")
-	for i, s := range segs {
-		segs[i] = strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
-	}
-	return strings.Join(segs, "/")
-}
-
-// retype makes a rename copy give dst the Content-Type of its extension: a
-// plain copy keeps src's, which for "x.html.filepart" is not text/html.
-// Replacing it replaces all of src's metadata, so the rest is carried over.
-func (u *userFS) retype(ctx context.Context, in *s3.CopyObjectInput, src, dst string) error {
-	want := contentType(dst)
-	if want == "" {
-		return nil
-	}
-	head, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
-	if err != nil {
-		return err
-	}
-	if aws.ToString(head.ContentType) == want {
-		return nil
-	}
-	in.MetadataDirective = types.MetadataDirectiveReplace
-	in.ContentType = &want
-	in.Metadata = head.Metadata
-	in.CacheControl = head.CacheControl
-	in.ContentDisposition = head.ContentDisposition
-	in.ContentEncoding = head.ContentEncoding
-	in.ContentLanguage = head.ContentLanguage
-	in.WebsiteRedirectLocation = head.WebsiteRedirectLocation
-	if t, err := http.ParseTime(aws.ToString(head.ExpiresString)); err == nil {
-		in.Expires = &t
-	}
-	return nil
 }
 
 // ---------- listing / stat ----------
