@@ -316,7 +316,11 @@ func (s *Server) handleConn(nc net.Conn) {
 	sc, chans, reqs, err := ssh.NewServerConn(activityConn{Conn: nc, guard: g}, sshCfg)
 	authDone(err)
 	if err != nil {
-		log.Log(context.Background(), handshakeLogLevel(err), "handshake failed", "err", err)
+		if g.closedByShutdown() {
+			log.Debug("handshake closed by shutdown", "err", err)
+		} else {
+			log.Log(context.Background(), handshakeLogLevel(err), "handshake failed", "err", err)
+		}
 		return
 	}
 	defer sc.Close()
@@ -394,18 +398,22 @@ func serveSession(ch ssh.Channel, reqs <-chan *ssh.Request, fs *userFS) {
 		if !ok {
 			continue
 		}
-		// Cancel when either the SSH channel reader hits EOF/error (including
-		// half-close) or reqs closes on channel/connection termination, so
-		// blocked S3 GETs abort before pkg/sftp waits for workers to drain.
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		// Cancel readCtx on SSH channel EOF/half-close or connection termination
+		// (so blocked downloads and non-transfer ops abort promptly), while
+		// connCtx remains live across normal half-close after SSH_FXP_CLOSE so
+		// accepted uploads and renames can finalize.
+		connCtx, cancelConn := context.WithCancel(context.Background())
+		defer cancelConn()
+		readCtx, cancelRead := context.WithCancel(connCtx)
+		defer cancelRead()
 		go func() {
 			handleRequests(reqs, fs.sess)
-			cancel()
+			cancelConn()
 		}()
 		sessionFS := *fs
-		sessionFS.ctx = ctx
-		srv := sftp.NewRequestServer(sessionChannel{ReadWriteCloser: ch, cancel: cancel, sess: fs.sess}, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
+		sessionFS.ctx = readCtx
+		sessionFS.connCtx = connCtx
+		srv := sftp.NewRequestServer(sessionChannel{ReadWriteCloser: ch, cancel: cancelRead, sess: fs.sess}, sftp.Handlers{FileGet: &sessionFS, FilePut: &sessionFS, FileCmd: &sessionFS, FileList: &sessionFS})
 		if err := srv.Serve(); err != nil && !errors.Is(err, io.EOF) {
 			fs.sess.log.Info("sftp session ended", "err", err)
 		}

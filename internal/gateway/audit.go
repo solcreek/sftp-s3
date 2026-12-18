@@ -117,6 +117,19 @@ func (s *session) endTransfer() {
 	}
 }
 
+func (s *session) endUpload(key string, ok bool) {
+	if s != nil && s.guard != nil {
+		s.guard.endUpload(key, ok)
+	}
+}
+
+func (s *session) beginRename(src string) bool {
+	if s == nil || s.guard == nil {
+		return true
+	}
+	return s.guard.beginRename(src)
+}
+
 func (s *session) isDraining() bool {
 	if s == nil || s.guard == nil {
 		return false

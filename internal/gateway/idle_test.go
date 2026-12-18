@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -834,14 +836,22 @@ func TestShutdownPreservesGraceAfterRecentTransferClose(t *testing.T) {
 }
 
 type mockNetConn struct {
-	net.Conn // nil; only Write and Close are used by activityConn tests
+	net.Conn // nil; only Read, Write, and Close are used by activityConn tests
 	closed   atomic.Int32
+	readFn   func([]byte) (int, error)
 	writeFn  func([]byte) (int, error)
 }
 
 func (m *mockNetConn) Close() error {
 	m.closed.Add(1)
 	return nil
+}
+
+func (m *mockNetConn) Read(p []byte) (int, error) {
+	if m.readFn != nil {
+		return m.readFn(p)
+	}
+	return 0, io.EOF
 }
 
 func (m *mockNetConn) Write(p []byte) (int, error) {
@@ -931,6 +941,40 @@ func TestActivityConnRefreshesIdleDuringSlowIncrementalWrite(t *testing.T) {
 	close(unblock)
 	if err := <-writeDone; !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("stalled Write err = %v, want ErrClosedPipe", err)
+	}
+
+	// 3. Incremental Read refreshes IdleTimeout when activeTransfers > 0, and
+	// does NOT refresh when activeTransfers == 0.
+	ncRead := &mockNetConn{
+		readFn: func(p []byte) (int, error) {
+			return copy(p, "chunk"), nil
+		},
+	}
+	gRead := newConnGuard(ncRead, nil, 100*time.Millisecond, time.Second)
+	if !gRead.activate(ncRead, slog.Default()) {
+		t.Fatal("activate gRead failed")
+	}
+	if !gRead.beginTransfer() {
+		t.Fatal("beginTransfer failed")
+	}
+	acRead := activityConn{Conn: ncRead, guard: gRead}
+	buf := make([]byte, 8)
+	for range 4 {
+		time.Sleep(40 * time.Millisecond)
+		if n, err := acRead.Read(buf); err != nil || n == 0 {
+			t.Fatalf("acRead.Read = %d, %v", n, err)
+		}
+	}
+	if ncRead.closed.Load() != 0 {
+		t.Fatal("idle timeout closed active upload transport read")
+	}
+	gRead.endTransfer()
+	for range 4 {
+		time.Sleep(40 * time.Millisecond)
+		_, _ = acRead.Read(buf)
+	}
+	if ncRead.closed.Load() == 0 {
+		t.Fatal("transport read with no active transfers unexpectedly kept idle connection alive")
 	}
 }
 
@@ -1030,7 +1074,7 @@ func TestShutdownCancelsStalledPreOpenHeadObject(t *testing.T) {
 		inHead := make(chan struct{}, 4)
 		releaseHead := make(chan struct{})
 		release := sync.OnceFunc(func() { close(releaseHead) })
-		t.Cleanup(release)
+		defer release()
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if holdHead.Load() && r.Method == http.MethodHead {
 				inHead <- struct{}{}
@@ -1050,7 +1094,6 @@ func TestShutdownCancelsStalledPreOpenHeadObject(t *testing.T) {
 			c.IdleTimeout = time.Hour
 			c.drainGrace = time.Second
 		})
-		e.s3 = e.srv.cfg.Client
 		e.put("alice/read.bin", []byte("hi"))
 		cKeep := e.sftp("alice")
 		fKeep, err := cKeep.Create("keepalive-open.bin")
@@ -1128,10 +1171,10 @@ func TestShutdownKeepsAcceptedRenameAliveAndRejectsNewRenames(t *testing.T) {
 	inCopy := make(chan struct{}, 1)
 	releaseCopy := make(chan struct{})
 	release := sync.OnceFunc(func() { close(releaseCopy) })
-	t.Cleanup(release)
+	defer release()
 	var copyCtxErr atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" {
+		if r.Method == http.MethodPut && strings.Contains(r.Header.Get("X-Amz-Copy-Source"), "a.filepart") {
 			select {
 			case inCopy <- struct{}{}:
 			default:
@@ -1154,8 +1197,6 @@ func TestShutdownKeepsAcceptedRenameAliveAndRejectsNewRenames(t *testing.T) {
 		c.IdleTimeout = time.Hour
 		c.drainGrace = 60 * time.Millisecond
 	})
-	// e.newEnv keeps its initial s3 client on e.s3; point e.s3 at our wrapped client too.
-	e.s3 = e.srv.cfg.Client
 	e.put("alice/a.filepart", []byte("alpha"))
 	e.put("alice/b.filepart", []byte("beta"))
 	c1 := e.sftp("alice")
@@ -1264,7 +1305,6 @@ func TestIdleTimeoutCancelsStalledS3UploadAndAbortsMultipart(t *testing.T) {
 		c.PartSize = 5 << 20
 	})
 
-	e.s3 = e.srv.cfg.Client
 	conn, err := e.sshDial("alice", "alice-pw")
 	if err != nil {
 		t.Fatal(err)
@@ -1325,6 +1365,362 @@ func TestIdleTimeoutCancelsStalledS3UploadAndAbortsMultipart(t *testing.T) {
 	}
 }
 
+func TestShutdownPreLoginDoesNotLogAuthFailureOrBan(t *testing.T) {
+	logs := captureJSON(t)
+	e := newEnv(t, func(c *Config) {
+		c.LoginTimeout = 30 * time.Second
+		c.BanThreshold = 1
+	})
+
+	inAuth := make(chan struct{})
+	signalAuth := sync.OnceFunc(func() { close(inAuth) })
+	releaseAuth := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseAuth) })
+	defer release()
+
+	dialErr := make(chan error, 1)
+	go func() {
+		_, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			User:            "alice",
+			HostKeyCallback: ssh.FixedHostKey(e.hostPK),
+			AuthCallback: func(ctx *ssh.ClientAuthContext) (ssh.AuthMethod, error) {
+				signalAuth()
+				<-releaseAuth
+				return ssh.Password("alice-pw"), nil
+			},
+		})
+		dialErr <- err
+	}()
+
+	select {
+	case <-inAuth:
+	case <-time.After(2 * time.Second):
+		t.Fatal("client did not enter SSH auth")
+	}
+
+	e.stop()
+	release()
+	if err := <-dialErr; err == nil {
+		t.Fatal("pre-login client unexpectedly succeeded during shutdown")
+	}
+
+	evs := auditEvents(t, logs)
+	if len(named(evs, evLoginFailed)) != 0 {
+		t.Fatalf("drain-closed handshake logged login_failed: %v", evs)
+	}
+	if total, _ := e.srv.bans.counts(); total != 0 {
+		t.Fatalf("ban count = %d, want 0", total)
+	}
+	for _, rec := range records(t, logs) {
+		if rec["msg"] == "handshake failed" {
+			t.Fatalf("drain-closed handshake logged Info failure: %v", rec)
+		}
+	}
+}
+
+func sendSFTPPacket(t *testing.T, w io.Writer, pktType byte, body []byte) {
+	t.Helper()
+	var frame bytes.Buffer
+	binary.Write(&frame, binary.BigEndian, uint32(1+len(body)))
+	frame.WriteByte(pktType)
+	frame.Write(body)
+	if _, err := w.Write(frame.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func readSFTPPacket(t *testing.T, r io.Reader) (byte, []byte) {
+	t.Helper()
+	var hdr [4]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		t.Fatalf("read packet header: %v", err)
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		t.Fatalf("read packet payload: %v", err)
+	}
+	return payload[0], payload[1:]
+}
+
+func appendSSHString(b []byte, s []byte) []byte {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	b = append(b, lenBuf[:]...)
+	return append(b, s...)
+}
+
+func TestUploadSurvivesHalfCloseAfterFXPClose(t *testing.T) {
+	backend := s3mem.New()
+	if err := backend.CreateBucket(testBucket); err != nil {
+		t.Fatal(err)
+	}
+	handler := gofakes3.New(backend).Server()
+	var delayPut atomic.Bool
+	inPut := make(chan struct{}, 1)
+	putDone := make(chan struct{}, 1)
+	var putCtxErr atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if delayPut.Load() && r.Method == http.MethodPut {
+			body, _ := io.ReadAll(r.Body)
+			select {
+			case inPut <- struct{}{}:
+			default:
+			}
+			time.Sleep(150 * time.Millisecond)
+			if err := r.Context().Err(); err != nil {
+				putCtxErr.Store(err)
+				w.WriteHeader(http.StatusRequestTimeout)
+				select {
+				case putDone <- struct{}{}:
+				default:
+				}
+				return
+			}
+			r2 := r.Clone(r.Context())
+			r2.Body = io.NopCloser(bytes.NewReader(body))
+			r2.ContentLength = int64(len(body))
+			handler.ServeHTTP(w, r2)
+			select {
+			case putDone <- struct{}{}:
+			default:
+			}
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t, func(c *Config) {
+		c.Client = testS3Client(srv.URL)
+		c.Bucket = testBucket
+		c.Prefix = ""
+	})
+	conn, err := e.sshDial("alice", "alice-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ch, reqs, err := conn.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go ssh.DiscardRequests(reqs)
+	defer ch.Close()
+	if ok, err := ch.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"sftp"})); err != nil || !ok {
+		t.Fatalf("sftp subsystem failed: ok=%v err=%v", ok, err)
+	}
+
+	// INIT (type 1, version 3)
+	var initBody [4]byte
+	binary.BigEndian.PutUint32(initBody[:], 3)
+	sendSFTPPacket(t, ch, 1, initBody[:])
+	if typ, _ := readSFTPPacket(t, ch); typ != 2 {
+		t.Fatalf("INIT reply type = %d, want 2 (VERSION)", typ)
+	}
+
+	// OPEN (type 3): id=1, path="halfclose.bin", pflags=WRITE|CREAT|TRUNC (0x1a), attrs=0
+	var openBody []byte
+	openBody = binary.BigEndian.AppendUint32(openBody, 1)
+	openBody = appendSSHString(openBody, []byte("halfclose.bin"))
+	openBody = binary.BigEndian.AppendUint32(openBody, 0x1a)
+	openBody = binary.BigEndian.AppendUint32(openBody, 0)
+	sendSFTPPacket(t, ch, 3, openBody)
+	typ, data := readSFTPPacket(t, ch)
+	if typ != 102 { // SSH_FXP_HANDLE
+		t.Fatalf("OPEN reply type = %d, want 102 (HANDLE)", typ)
+	}
+	hlen := binary.BigEndian.Uint32(data[4:8])
+	handle := data[8 : 8+hlen]
+
+	// WRITE (type 6): id=2
+	var writeBody []byte
+	writeBody = binary.BigEndian.AppendUint32(writeBody, 2)
+	writeBody = appendSSHString(writeBody, handle)
+	writeBody = binary.BigEndian.AppendUint64(writeBody, 0)
+	writeBody = appendSSHString(writeBody, []byte("hello-halfclose"))
+	sendSFTPPacket(t, ch, 6, writeBody)
+	if typ, data := readSFTPPacket(t, ch); typ != 101 || binary.BigEndian.Uint32(data[4:8]) != 0 {
+		t.Fatalf("WRITE reply = (%d, %v)", typ, data)
+	}
+
+	// Delay S3 PutObject, send SSH_FXP_CLOSE (type 4), wait until PutObject
+	// starts, and immediately half-close.
+	delayPut.Store(true)
+	var closeBody []byte
+	closeBody = binary.BigEndian.AppendUint32(closeBody, 3)
+	closeBody = appendSSHString(closeBody, handle)
+	sendSFTPPacket(t, ch, 4, closeBody)
+	select {
+	case <-inPut:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CLOSE did not reach S3 PutObject")
+	}
+	if err := ch.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+
+	// pkg/sftp's packetManager may finish closing s.fini right after PutObject
+	// before flushing SSH_FXP_STATUS, so either OK status or EOF is valid once
+	// PutObject completes without context cancellation.
+	var hdr [4]byte
+	if _, err := io.ReadFull(ch, hdr[:]); err == nil {
+		n := binary.BigEndian.Uint32(hdr[:])
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(ch, payload); err != nil {
+			t.Fatalf("read CLOSE payload: %v", err)
+		}
+		if payload[0] != 101 || binary.BigEndian.Uint32(payload[5:9]) != 0 {
+			t.Fatalf("CLOSE status = (%d, %x), want OK across half-close", payload[0], payload[1:])
+		}
+	} else if !errors.Is(err, io.EOF) {
+		t.Fatalf("read CLOSE reply: %v", err)
+	}
+	select {
+	case <-putDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("PutObject did not finish")
+	}
+	if v := putCtxErr.Load(); v != nil {
+		t.Fatalf("PutObject canceled on normal half-close: %v", v)
+	}
+	if body, ok := e.object("alice/halfclose.bin"); !ok || string(body) != "hello-halfclose" {
+		t.Fatalf("uploaded object = (%v, %q), want %q", ok, body, "hello-halfclose")
+	}
+}
+
+func TestShutdownAllowsFinalizationRenameForAdmittedUpload(t *testing.T) {
+	e := newEnv(t, func(c *Config) {
+		c.IdleTimeout = time.Hour
+		c.drainGrace = 100 * time.Millisecond
+	})
+	e.put("alice/other.filepart", []byte("other"))
+	c := e.sftp("alice")
+
+	f, err := c.Create("report.html.filepart")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("<h1>ok</h1>")); err != nil {
+		t.Fatal(err)
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+	waitForDraining(t, e)
+
+	// Finishing the admitted upload during drain succeeds and enables one
+	// finalization rename during drainGrace.
+	if err := f.Close(); err != nil {
+		t.Fatalf("Close admitted upload during drain: %v", err)
+	}
+	if err := c.Rename("report.html.filepart", "report.html"); err != nil {
+		t.Fatalf("finalization Rename failed during drain: %v", err)
+	}
+	// Unrelated renames are still rejected.
+	if err := c.Rename("other.filepart", "other.txt"); err == nil {
+		t.Fatal("unrelated Rename succeeded while draining")
+	}
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown did not complete after finalization rename")
+	}
+	if body, ok := e.object("alice/report.html"); !ok || string(body) != "<h1>ok</h1>" {
+		t.Fatalf("finalized object = (%v, %q), want %q", ok, body, "<h1>ok</h1>")
+	}
+	if _, ok := e.object("alice/report.html.filepart"); ok {
+		t.Fatal("source .filepart still present after finalization rename")
+	}
+}
+
+func TestClientDisconnectCancelsBlockedRename(t *testing.T) {
+	backend := s3mem.New()
+	if err := backend.CreateBucket(testBucket); err != nil {
+		t.Fatal(err)
+	}
+	handler := gofakes3.New(backend).Server()
+	inCopy := make(chan struct{}, 1)
+	copyCanceled := make(chan struct{}, 1)
+	doneTest := make(chan struct{})
+	stopHandlers := sync.OnceFunc(func() { close(doneTest) })
+	defer stopHandlers()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.Header.Get("X-Amz-Copy-Source") != "" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case inCopy <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case copyCanceled <- struct{}{}:
+				default:
+				}
+			case <-doneTest:
+			}
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t, func(c *Config) {
+		c.Client = testS3Client(srv.URL)
+		c.Bucket = testBucket
+		c.Prefix = ""
+		c.IdleTimeout = time.Hour
+	})
+	e.put("alice/a.filepart", []byte("alpha"))
+
+	conn, err := e.sshDial("alice", "alice-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	renameErr := make(chan error, 1)
+	go func() {
+		renameErr <- c.Rename("a.filepart", "a.txt")
+	}()
+	select {
+	case <-inCopy:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Rename did not reach S3 CopyObject")
+	}
+
+	conn.Close()
+	select {
+	case <-copyCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked Rename CopyObject was not canceled on client disconnect")
+	}
+	if err := <-renameErr; err == nil {
+		t.Fatal("Rename unexpectedly succeeded after disconnect")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		e.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown hung after disconnected Rename")
+	}
+}
+
 type mockCloser struct {
 	closed atomic.Int32
 }
@@ -1344,6 +1740,10 @@ func TestConnGuardEdgeCases(t *testing.T) {
 		t.Fatal("nil session beginTransfer returned false")
 	}
 	nilSess.endTransfer()
+	nilSess.endUpload("x", true)
+	if !nilSess.beginRename("x") {
+		t.Fatal("nil session beginRename returned false")
+	}
 	if nilSess.isDraining() {
 		t.Fatal("nil session isDraining returned true")
 	}
@@ -1351,6 +1751,9 @@ func TestConnGuardEdgeCases(t *testing.T) {
 	nilSess.endChannelWrite()
 	if (&userFS{}).opCtx(&sftp.Request{}) == nil {
 		t.Fatal("opCtx with nil session ctx returned nil")
+	}
+	if (&userFS{}).connContext(&sftp.Request{}) == nil {
+		t.Fatal("connContext with nil session ctx returned nil")
 	}
 
 	// 2. Register fails once Server is draining; serverDraining propagates to guards.
@@ -1433,6 +1836,9 @@ func TestConnGuardEdgeCases(t *testing.T) {
 	g3.stop()
 	if g3.beginTransfer() {
 		t.Fatal("beginTransfer succeeded after stop")
+	}
+	if g3.beginRename("x") {
+		t.Fatal("beginRename succeeded after stop")
 	}
 
 	// 6. idleTimeout < drainGrace clamps shutdown grace to idleTimeout,

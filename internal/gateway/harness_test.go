@@ -70,6 +70,7 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
+	origClient := client
 	cfg := Config{
 		Client:   client,
 		Bucket:   bucket,
@@ -82,6 +83,11 @@ func newEnv(t *testing.T, opts ...envOpt) *env {
 	}
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.Client != origClient {
+		client, bucket, base = cfg.Client, cfg.Bucket, cfg.Prefix
+	} else {
+		bucket = cfg.Bucket
 	}
 	srv, err := New(cfg)
 	if err != nil {
