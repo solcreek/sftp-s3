@@ -32,7 +32,7 @@ type s3Lister struct {
 	closed   bool
 }
 
-func newS3Lister(ctx context.Context, client *s3.Client, bucket, prefix string, maxKeys int32, sess *session) *s3Lister {
+func newS3Lister(ctx context.Context, client *s3.Client, bucket, prefix string, maxKeys int32, sess *session) (*s3Lister, error) {
 	c, cancel := context.WithCancel(ctx)
 	l := &s3Lister{
 		client:  client,
@@ -44,7 +44,11 @@ func newS3Lister(ctx context.Context, client *s3.Client, bucket, prefix string, 
 		cancel:  cancel,
 	}
 	l.reset()
-	return l
+	if err := l.nextPage(); err != nil {
+		l.cancel()
+		return nil, err
+	}
+	return l, nil
 }
 
 // reset rewinds the paginator to offset 0; l.mu must be held (or called during init).
@@ -84,19 +88,20 @@ func (l *s3Lister) ListAt(dst []os.FileInfo, off int64) (int, error) {
 	if off < l.bufOff {
 		l.reset()
 	}
-	for off >= l.bufOff+int64(len(l.buf)) {
-		if l.done {
-			return 0, io.EOF
+	var copied int
+	for copied < len(dst) {
+		curOff := off + int64(copied)
+		for curOff >= l.bufOff+int64(len(l.buf)) {
+			if l.done {
+				return copied, io.EOF
+			}
+			if err := l.nextPage(); err != nil {
+				return copied, err
+			}
 		}
-		if err := l.nextPage(); err != nil {
-			return 0, err
-		}
+		copied += copy(dst[copied:], l.buf[curOff-l.bufOff:])
 	}
-	n := copy(dst, l.buf[off-l.bufOff:])
-	if n < len(dst) && l.done {
-		return n, io.EOF
-	}
-	return n, nil
+	return copied, nil
 }
 
 // nextPage fetches the next ListObjectsV2 page and replaces l.buf; l.mu must be held.
