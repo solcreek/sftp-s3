@@ -18,6 +18,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/johannesboyne/gofakes3"
 	"github.com/johannesboyne/gofakes3/backend/s3mem"
+	"github.com/pkg/sftp"
 )
 
 func TestListStreamsPagesLazily(t *testing.T) {
@@ -46,11 +47,16 @@ func TestListStreamsPagesLazily(t *testing.T) {
 	}
 
 	u := &userFS{client: e.s3, bucket: testBucket, root: "alice/", listPageSize: 3}
-	l := u.list(context.Background(), "/big")
+	l, err := u.list(context.Background(), "/big")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer l.Close()
 
-	if listCalls.Load() != 0 {
-		t.Fatalf("list() made %d S3 calls eagerly, want 0", listCalls.Load())
+	// Opening fetches only the first page, so access/bucket errors surface on
+	// OPENDIR while keeping memory bounded to one page.
+	if listCalls.Load() != 1 {
+		t.Fatalf("list() made %d S3 calls, want 1", listCalls.Load())
 	}
 
 	var got []string
@@ -62,13 +68,12 @@ func TestListStreamsPagesLazily(t *testing.T) {
 		calls int32
 	}{
 		{0, 2, false, 1},
-		{2, 1, false, 1},
-		{3, 2, false, 2},
-		{5, 1, false, 2},
+		{2, 2, false, 2},
+		{4, 2, false, 2},
 		{6, 2, false, 3},
-		{8, 1, false, 3},
-		{9, 2, false, 4},
-		{11, 1, true, 4},
+		{8, 2, false, 4},
+		{10, 2, false, 4},
+		{12, 0, true, 4},
 	}
 	for _, step := range wantCalls {
 		n, err := l.ListAt(dst, step.off)
@@ -91,6 +96,12 @@ func TestListStreamsPagesLazily(t *testing.T) {
 	}
 	if !slices.Equal(got, wantNames) {
 		t.Fatalf("streamed names = %v, want %v", got, wantNames)
+	}
+
+	// Partial read across the end returns the remaining items with io.EOF.
+	dst3 := make([]os.FileInfo, 3)
+	if n, err := l.ListAt(dst3, 11); n != 1 || err != io.EOF || nameOrEmpty(dst3[0]) != "f11" {
+		t.Fatalf("partial tail ListAt(off=11, len=3) = (%d, %v, %q), want (1, EOF, f11)", n, err, nameOrEmpty(dst3[0]))
 	}
 
 	// Verify end-to-end via SFTP ReadDir as well.
@@ -222,7 +233,10 @@ func TestListOffsetSemanticsAndClose(t *testing.T) {
 		e.put(fmt.Sprintf("alice/off/f%d", i), []byte("x"))
 	}
 	u := &userFS{client: e.s3, bucket: e.bucket, root: e.base + "alice/", listPageSize: 2}
-	l := u.list(context.Background(), "/off")
+	l, err := u.list(context.Background(), "/off")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer l.Close()
 
 	dst1 := make([]os.FileInfo, 1)
@@ -233,13 +247,14 @@ func TestListOffsetSemanticsAndClose(t *testing.T) {
 		t.Fatalf("empty dst before EOF: (%d, %v), want (0, nil)", n, err)
 	}
 
-	// Skip directly to offset 3 -> page 2 (f2, f3) -> returns f3.
-	if n, err := l.ListAt(dst1, 3); n != 1 || err != nil || dst1[0].Name() != "f3" {
-		t.Fatalf("ListAt(off=3) = (%d, %v, %q), want (1, nil, f3)", n, err, nameOrEmpty(dst1[0]))
+	// Skip directly to offset 3 with len=2: fills f3 from page 2 + f4 from page 3.
+	dst2 := make([]os.FileInfo, 2)
+	if n, err := l.ListAt(dst2, 3); n != 2 || err != nil || nameOrEmpty(dst2[0]) != "f3" || nameOrEmpty(dst2[1]) != "f4" {
+		t.Fatalf("ListAt(off=3, len=2) = (%d, %v, %q, %q), want (2, nil, f3, f4)", n, err, nameOrEmpty(dst2[0]), nameOrEmpty(dst2[1]))
 	}
-	// Next offset 4 -> last page (f4) -> returns f4 at EOF (n == len(dst), err == nil).
-	if n, err := l.ListAt(dst1, 4); n != 1 || err != nil || dst1[0].Name() != "f4" {
-		t.Fatalf("ListAt(off=4) = (%d, %v, %q), want (1, nil, f4)", n, err, nameOrEmpty(dst1[0]))
+	// At offset 4 with len=2: fills f4 from last page and returns io.EOF.
+	if n, err := l.ListAt(dst2, 4); n != 1 || err != io.EOF || nameOrEmpty(dst2[0]) != "f4" {
+		t.Fatalf("ListAt(off=4, len=2) = (%d, %v, %q), want (1, EOF, f4)", n, err, nameOrEmpty(dst2[0]))
 	}
 	// Empty dst at EOF and past EOF returns io.EOF.
 	if n, err := l.ListAt(nil, 5); n != 0 || err != io.EOF {
@@ -250,7 +265,6 @@ func TestListOffsetSemanticsAndClose(t *testing.T) {
 	}
 
 	// Rewind to offset 0 resets the paginator and serves from the start.
-	dst2 := make([]os.FileInfo, 2)
 	if n, err := l.ListAt(dst2, 0); n != 2 || err != nil || dst2[0].Name() != "f0" || dst2[1].Name() != "f1" {
 		t.Fatalf("rewind ListAt(off=0) = (%d, %v), names=(%q, %q)", n, err, nameOrEmpty(dst2[0]), nameOrEmpty(dst2[1]))
 	}
@@ -271,6 +285,19 @@ func nameOrEmpty(fi os.FileInfo) string {
 }
 
 func TestListErrorMidStreamAndCancelOnClose(t *testing.T) {
+	t.Run("first_page_error_fails_opendir", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(srv.Close)
+
+		u := &userFS{client: testS3Client(srv.URL), bucket: testBucket, root: "alice/"}
+		la, err := u.Filelist(&sftp.Request{Method: "List", Filepath: "/d"})
+		if err == nil || la != nil {
+			t.Fatalf("Filelist(List) = (%v, %v), want (nil, non-nil err)", la, err)
+		}
+	})
+
 	t.Run("second_page_500_fails_readdir", func(t *testing.T) {
 		backend := s3mem.New()
 		if err := backend.CreateBucket(testBucket); err != nil {
@@ -330,7 +357,10 @@ func TestListErrorMidStreamAndCancelOnClose(t *testing.T) {
 		}
 
 		u := &userFS{client: client, bucket: testBucket, root: "alice/", listPageSize: 2}
-		l := u.list(context.Background(), "/d")
+		l, err := u.list(context.Background(), "/d")
+		if err != nil {
+			t.Fatal(err)
+		}
 
 		dst := make([]os.FileInfo, 2)
 		if n, err := l.ListAt(dst, 0); n != 2 || err != nil {
@@ -370,7 +400,10 @@ func TestListManySubdirsBoundedDedup(t *testing.T) {
 		e.put(fmt.Sprintf("alice/subs/%s/", name), nil)
 	}
 	u := &userFS{client: e.s3, bucket: e.bucket, root: e.base + "alice/", listPageSize: 3}
-	l := u.list(context.Background(), "/subs")
+	l, err := u.list(context.Background(), "/subs")
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer l.Close()
 
 	var got []string

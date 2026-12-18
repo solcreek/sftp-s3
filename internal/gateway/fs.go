@@ -294,7 +294,11 @@ func (u *userFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := u.opCtx(r)
 	switch r.Method {
 	case "List":
-		return u.list(ctx, r.Filepath), nil
+		l, err := u.list(ctx, r.Filepath)
+		if err != nil {
+			return nil, err
+		}
+		return l, nil
 	case "Stat", "Lstat":
 		fi, err := u.stat(ctx, r.Filepath)
 		if err != nil {
@@ -326,7 +330,7 @@ func (u *userFS) stat(ctx context.Context, p string) (os.FileInfo, error) {
 	return nil, os.ErrNotExist
 }
 
-func (u *userFS) list(ctx context.Context, p string) *s3Lister {
+func (u *userFS) list(ctx context.Context, p string) (*s3Lister, error) {
 	return newS3Lister(ctx, u.client, u.bucket, u.dirKey(p), u.listPageSize, u.sess)
 }
 
