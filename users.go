@@ -29,20 +29,23 @@ func loadUsers(s, bucket, prefix string) (map[string]gateway.User, error) {
 //
 //	{"users": [{"username": "alice", "password_hash": "$2a$...",
 //	            "public_keys": ["ssh-ed25519 AAAA..."],
-//	            "bucket": "alice-uploads", "prefix": ""}]}
+//	            "bucket": "alice-uploads", "prefix": "",
+//	            "permissions": ["read", "write"]}]}
 //
 // bucket defaults to S3_BUCKET. An absent prefix means <S3_PREFIX><name>/,
 // as for line-format users; "" is the bucket root; otherwise it ends in "/".
+// An absent permissions field grants full access (read, write, delete).
 type usersFile struct {
 	Users []jsonUser `json:"users"`
 }
 
 type jsonUser struct {
-	Username     string   `json:"username"`
-	PasswordHash string   `json:"password_hash"`
-	PublicKeys   []string `json:"public_keys"`
-	Bucket       string   `json:"bucket"`
-	Prefix       *string  `json:"prefix"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"password_hash"`
+	PublicKeys   []string  `json:"public_keys"`
+	Bucket       string    `json:"bucket"`
+	Prefix       *string   `json:"prefix"`
+	Permissions  *[]string `json:"permissions"`
 	// Password is only recognized to refuse it with a useful message.
 	Password string `json:"password"`
 }
@@ -94,6 +97,16 @@ func parseUsersJSON(data []byte, bucket, prefix string) (map[string]gateway.User
 		}
 		if u.Root = prefix + name + "/"; ju.Prefix != nil {
 			u.Root = *ju.Prefix
+		}
+		if ju.Permissions != nil {
+			perms := *ju.Permissions
+			if perms == nil {
+				perms = []string{}
+			}
+			if err := gateway.ValidatePermissions(perms); err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			u.Permissions = perms
 		}
 		users[name] = u
 	}

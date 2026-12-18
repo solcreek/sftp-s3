@@ -102,9 +102,9 @@ func TestParseUsersJSON(t *testing.T) {
 	key, pub := authorizedKey(t, "bob@laptop")
 	in := `{"users": [
 	  {"username": "alice", "password_hash": "` + testHash + `", "bucket": "alpha", "prefix": ""},
-	  {"username": "bob", "public_keys": ["` + key + `"]},
-	  {"username": "carol", "password_hash": "` + testHash + `", "prefix": "in/coming/"},
-	  {"username": "john.doe@example.com", "password_hash": "` + testHash + `", "bucket": "beta"}
+	  {"username": "bob", "public_keys": ["` + key + `"], "permissions": ["read"]},
+	  {"username": "carol", "password_hash": "` + testHash + `", "prefix": "in/coming/", "permissions": ["write"]},
+	  {"username": "john.doe@example.com", "password_hash": "` + testHash + `", "bucket": "beta", "permissions": ["read", "write"]}
 	]}`
 	users, err := loadUsers("\n  "+in, "default", "tenants/")
 	if err != nil {
@@ -123,6 +123,17 @@ func TestParseUsersJSON(t *testing.T) {
 		u := users[name]
 		if u.Bucket != w[0] || u.Root != w[1] {
 			t.Errorf("%s: s3://%s/%s, want s3://%s/%s", name, u.Bucket, u.Root, w[0], w[1])
+		}
+	}
+	wantPerms := map[string][]string{
+		"alice":                nil,
+		"bob":                  {"read"},
+		"carol":                {"write"},
+		"john.doe@example.com": {"read", "write"},
+	}
+	for name, wp := range wantPerms {
+		if !slices.Equal(users[name].Permissions, wp) || (users[name].Permissions == nil) != (wp == nil) {
+			t.Errorf("%s: permissions = %#v, want %#v", name, users[name].Permissions, wp)
 		}
 	}
 	if users["alice"].PasswordHash != testHash || users["alice"].Password != "" {
@@ -150,6 +161,9 @@ func TestParseUsersJSONErrors(t *testing.T) {
 		user(`"username": "a", "password": "hunter2"`):                            `use "password_hash"`,
 		user(`"username": "a", "password_hash": "hunter2"`):                       "not a bcrypt hash",
 		user(`"username": "a", "public_keys": ["ssh-ed25519 AAAAnotbase64"]`):     "public key 1 is unreadable",
+		user(`"username": "a", "permissions": [], ` + h):                          "must not be empty",
+		user(`"username": "a", "permissions": ["admin"], ` + h):                   "unknown permission",
+		user(`"username": "a", "permissions": ["read", "read"], ` + h):            "duplicate permission",
 		`{"users": [{"username": "a", ` + h + `}, {"username": "a", ` + h + `}]}`: "listed twice",
 	} {
 		_, err := loadUsers(in, "default", "")

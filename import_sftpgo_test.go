@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -92,14 +94,17 @@ func TestImportSFTPGoFixture(t *testing.T) {
 	for name, want := range map[string]struct {
 		bucket, root string
 		keys         int
+		perms        []string
 	}{
-		"alice": {"cust-alpha", "", 0},
-		"bob":   {"cust-beta", "incoming/", 1},
-		"erin":  {"cust-delta", "erin/", 0},
+		"alice": {"cust-alpha", "", 0, nil},
+		"bob":   {"cust-beta", "incoming/", 1, nil},
+		"erin":  {"cust-delta", "erin/", 0, []string{"read", "write"}},
 	} {
 		u := users[name]
-		if u.Bucket != want.bucket || u.Root != want.root || len(u.Keys) != want.keys || !isBcrypt(u.PasswordHash) {
-			t.Errorf("%s = bucket %q root %q, %d keys, hash %v; want %+v", name, u.Bucket, u.Root, len(u.Keys), isBcrypt(u.PasswordHash), want)
+		if u.Bucket != want.bucket || u.Root != want.root || len(u.Keys) != want.keys ||
+			!isBcrypt(u.PasswordHash) || !slices.Equal(u.Permissions, want.perms) {
+			t.Errorf("%s = bucket %q root %q, %d keys, hash %v, perms %v; want %+v",
+				name, u.Bucket, u.Root, len(u.Keys), isBcrypt(u.PasswordHash), u.Permissions, want)
 		}
 	}
 	// The bucket root must be explicit: without "prefix" it would become
@@ -122,7 +127,7 @@ func TestImportSFTPGoFixture(t *testing.T) {
 		`skipped user "dave": storage provider 0 is not S3`,
 		`user "erin": quotas not carried over`,
 		`user "erin": IP filters not carried over`,
-		`user "erin": permissions other than full access`,
+		`user "erin": permissions on "/" (list, download, upload) mapped to read, write`,
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)
@@ -213,6 +218,20 @@ func TestImportedUsersLogIn(t *testing.T) {
 			if _, err := backend.HeadObject(tc.bucket, tc.key); err != nil {
 				t.Fatalf("upload is not at s3://%s/%s: %v", tc.bucket, tc.key, err)
 			}
+			if tc.user == "erin" {
+				if _, err := c.ReadDir("/"); err != nil {
+					t.Fatalf("erin ReadDir: %v", err)
+				}
+				if err := c.Remove("/hello.txt"); !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("erin Remove = %v, want permission denied", err)
+				}
+				if f2, err := c.Create("/hello.txt"); !errors.Is(err, os.ErrPermission) {
+					if f2 != nil {
+						f2.Close()
+					}
+					t.Fatalf("erin overwrite Create = %v, want permission denied", err)
+				}
+			}
 		})
 	}
 	for _, tc := range []struct{ user, pass string }{{"alice", "bob-pass"}, {"carol", "carol-pass"}, {"dave", "dave-pass"}} {
@@ -276,11 +295,12 @@ func TestConvertSFTPGo(t *testing.T) {
 	key, _ := authorizedKey(t, "k@host")
 	fs := func(s3 string) string { return `"filesystem": {"provider": 1, "s3config": {` + s3 + `}}` }
 	tests := []struct {
-		name    string
-		users   []string
-		want    map[string]string   // user -> expected fragment of their output entry
-		without map[string][]string // user -> credentials ("hash", "keys") they must not have
-		warn    []string
+		name      string
+		users     []string
+		want      map[string]string   // user -> expected fragment of their output entry
+		wantPerms map[string][]string // user -> expected Permissions slice (if checked)
+		without   map[string][]string // user -> credentials ("hash", "keys", "permissions") they must not have
+		warn      []string
 	}{
 		{
 			name:  "argon2 password dropped, keys kept",
@@ -446,9 +466,83 @@ func TestConvertSFTPGo(t *testing.T) {
 				`user "a": virtual folders not carried over: /shared, /x`,
 				`user "a": quotas not carried over`,
 				`user "a": IP filters not carried over`,
-				`user "a": permissions other than full access`,
+				`user "a": per-path permissions not carried over (/ro); only "/" permissions apply`,
 				`user "a": member of groups staff, ops`,
 				`user "a": expiration date not carried over`,
+			},
+		},
+		{
+			name: "permissions exact mapping",
+			users: []string{
+				s3User("ro", `"permissions": {"/": ["list", "download"]}`),
+				s3User("wo", `"permissions": {"/": ["upload", "create_dirs"]}`),
+				s3User("nodelete", `"permissions": {"/": ["list", "download", "upload", "create_dirs"]}`),
+				s3User("rd", `"permissions": {"/": ["list", "download", "delete"]}`),
+				s3User("all", `"permissions": {"/": ["list", "download", "upload", "create_dirs", "overwrite", "delete", "rename"]}`),
+			},
+			want: map[string]string{
+				"ro":       `"permissions": [`,
+				"wo":       `"permissions": [`,
+				"nodelete": `"permissions": [`,
+				"rd":       `"permissions": [`,
+				"all":      `"username": "all"`,
+			},
+			wantPerms: map[string][]string{
+				"ro":       {"read"},
+				"wo":       {"write"},
+				"nodelete": {"read", "write"},
+				"rd":       {"read", "delete"},
+				"all":      nil,
+			},
+			without: map[string][]string{"all": {"permissions"}},
+		},
+		{
+			name: "permissions approximated and per-path warnings",
+			users: []string{
+				s3User("dlonly", `"permissions": {"/": ["download"]}`),
+				s3User("uponly", `"permissions": {"/": ["upload"]}`),
+				s3User("ow", `"permissions": {"/": ["list", "download", "upload", "overwrite"]}`),
+				s3User("sym", `"permissions": {"/": ["list", "download", "create_symlinks"]}`),
+				s3User("perpath", `"permissions": {"/": ["list", "download"], "/drop": ["upload", "create_dirs"]}`),
+			},
+			want: map[string]string{
+				"dlonly":  `"permissions": [`,
+				"uponly":  `"permissions": [`,
+				"ow":      `"username": "ow"`,
+				"sym":     `"permissions": [`,
+				"perpath": `"permissions": [`,
+			},
+			wantPerms: map[string][]string{
+				"dlonly":  {"read"},
+				"uponly":  {"write"},
+				"ow":      nil,
+				"sym":     {"read"},
+				"perpath": {"read"},
+			},
+			without: map[string][]string{"ow": {"permissions"}},
+			warn: []string{
+				`user "dlonly": permissions on "/" (download) mapped to read`,
+				`user "uponly": permissions on "/" (upload) mapped to write`,
+				`user "ow": permissions on "/" (list, download, upload, overwrite) mapped to full access`,
+				`user "sym": permissions on "/" (list, download, create_symlinks) mapped to read`,
+				`user "perpath": per-path permissions not carried over (/drop); only "/" permissions apply`,
+			},
+		},
+		{
+			name: "unusable permissions skipped",
+			users: []string{
+				s3User("empty", `"permissions": {"/": []}`),
+				`{"username": "missing", "status": 1, "password": "` + testHash + `", "permissions": {}, "filesystem": {"provider": 1, "s3config": {"bucket": "b", "region": "r1"}}}`,
+				`{"username": "subonly", "status": 1, "password": "` + testHash + `", "permissions": {"/sub": ["list", "download"]}, "filesystem": {"provider": 1, "s3config": {"bucket": "b", "region": "r1"}}}`,
+				s3User("symonly", `"permissions": {"/": ["create_symlinks"]}`),
+				s3User("ok", ""),
+			},
+			want: map[string]string{"ok": `"username": "ok"`},
+			warn: []string{
+				`skipped user "empty": no usable SFTP permissions in SFTPGo`,
+				`skipped user "missing": no usable SFTP permissions in SFTPGo`,
+				`skipped user "subonly": no usable SFTP permissions in SFTPGo`,
+				`skipped user "symonly": no usable SFTP permissions in SFTPGo`,
 			},
 		},
 		{
@@ -507,9 +601,14 @@ func TestConvertSFTPGo(t *testing.T) {
 					t.Errorf("user %q: want %q in\n%s", u.Username, frag, out)
 				}
 				for _, w := range tt.without[u.Username] {
-					if (w == "hash" && u.PasswordHash != "") || (w == "keys" && len(u.PublicKeys) > 0) {
+					if (w == "hash" && u.PasswordHash != "") ||
+						(w == "keys" && len(u.PublicKeys) > 0) ||
+						(w == "permissions" && len(u.Permissions) > 0) {
 						t.Errorf("user %q: has %s, want none", u.Username, w)
 					}
+				}
+				if wp, ok := tt.wantPerms[u.Username]; ok && !slices.Equal(u.Permissions, wp) {
+					t.Errorf("user %q: permissions = %v, want %v", u.Username, u.Permissions, wp)
 				}
 			}
 			lines := strings.Split(strings.TrimSpace(warn.String()), "\n")
