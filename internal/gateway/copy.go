@@ -64,6 +64,10 @@ func (u *userFS) rename(ctx context.Context, src, dst string) error {
 }
 
 func (u *userFS) copyMultipart(ctx context.Context, src, dst string, head *s3.HeadObjectOutput, size int64) error {
+	etag := aws.ToString(head.ETag)
+	if etag == "" {
+		return fmt.Errorf("store returned no ETag for %q", src)
+	}
 	created, err := u.client.CreateMultipartUpload(ctx, multipartCreateInput(u.bucket, dst, head))
 	if err != nil {
 		return err
@@ -129,15 +133,13 @@ func (u *userFS) copyMultipart(ctx context.Context, src, dst string, head *s3.He
 				end := min(start+partSize-1, size-1)
 				rng := fmt.Sprintf("bytes=%d-%d", start, end)
 				in := &s3.UploadPartCopyInput{
-					Bucket:          &u.bucket,
-					Key:             &dst,
-					UploadId:        &uploadID,
-					PartNumber:      &partNum,
-					CopySource:      &source,
-					CopySourceRange: &rng,
-				}
-				if aws.ToString(head.ETag) != "" {
-					in.CopySourceIfMatch = head.ETag
+					Bucket:            &u.bucket,
+					Key:               &dst,
+					UploadId:          &uploadID,
+					PartNumber:        &partNum,
+					CopySource:        &source,
+					CopySourceRange:   &rng,
+					CopySourceIfMatch: &etag,
 				}
 				out, err := u.client.UploadPartCopy(copyCtx, in)
 				if err != nil {
