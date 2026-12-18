@@ -26,6 +26,8 @@ const (
 	evRmdir       = "rmdir"
 	evRename      = "rename"
 	evSetstat     = "setstat"
+	evList        = "list"
+	evStat        = "stat"
 	evSessionEnd  = "session_end"
 )
 
@@ -166,6 +168,12 @@ func (s *session) end() {
 func (s *session) transfer(event, bucket, key string, n int64, start time.Time, err error) {
 	attrs := []any{"bucket", bucket, "key", key, "bytes", n, "duration_ms", time.Since(start).Milliseconds()}
 	audit(s.metrics, s.log, event, append(attrs, result(err)...)...)
+}
+
+func (s *session) denied(event, bucket, key string, err error) {
+	if s != nil {
+		audit(s.metrics, s.log, event, append([]any{"bucket", bucket, "key", key}, result(err)...)...)
+	}
 }
 
 // Reasons a login failed, as login_failed reports them.

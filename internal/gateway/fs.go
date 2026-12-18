@@ -25,6 +25,7 @@ type userFS struct {
 	client        *s3.Client
 	bucket        string
 	root          string // "" (the bucket root) or a prefix ending in "/"
+	perms         perms  // 0 means permAll
 	partSize      int64
 	maxReorder    int64
 	copyThreshold int64           // 0 means maxCopyObjectSize
@@ -80,6 +81,14 @@ func (u *userFS) connContext(r *sftp.Request) context.Context {
 // written, created, removed or renamed: at the bucket root it has no key.
 func isRoot(p string) bool { return path.Clean("/"+p) == "/" }
 
+func (u *userFS) can(p perms) bool {
+	have := u.perms
+	if have == 0 {
+		have = permAll
+	}
+	return have&p == p
+}
+
 // ---------- uploads ----------
 
 // Filewrite starts an upload. Its upload event is logged once S3 has
@@ -90,7 +99,7 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	defer u.sess.endOp()
 	key := u.key(r.Filepath)
 	start := time.Now()
-	if isRoot(r.Filepath) {
+	if !u.can(permWrite) || isRoot(r.Filepath) {
 		u.sess.transfer(evUpload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
@@ -100,15 +109,20 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
 	excl := pflags.Creat && pflags.Excl
-	if excl {
+	noOverwrite := !u.can(permDelete)
+	if excl || noOverwrite {
 		if u.sess.isDraining() {
 			u.sess.transfer(evUpload, u.bucket, key, 0, start, errShuttingDown)
 			return nil, errShuttingDown
 		}
 		_, err := u.client.HeadObject(u.opCtx(r), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 		if err == nil {
-			u.sess.transfer(evUpload, u.bucket, key, 0, start, os.ErrExist)
-			return nil, os.ErrExist
+			var denial error = sftp.ErrSSHFxPermissionDenied
+			if excl {
+				denial = os.ErrExist
+			}
+			u.sess.transfer(evUpload, u.bucket, key, 0, start, denial)
+			return nil, denial
 		}
 		if mapErr(err) != os.ErrNotExist {
 			u.sess.transfer(evUpload, u.bucket, key, 0, start, err)
@@ -131,7 +145,7 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	uploadCtx, cancelUpload := context.WithCancel(u.connContext(r))
 	w := newStreamWriter(u.maxReorder, func(body io.Reader) error {
 		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body}
-		if excl {
+		if excl || noOverwrite {
 			in.IfNoneMatch = aws.String("*")
 		}
 		if t := contentType(key); t != "" {
@@ -172,7 +186,7 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 	defer u.sess.endOp()
 	key := u.key(r.Filepath)
 	start := time.Now()
-	if isRoot(r.Filepath) {
+	if !u.can(permRead) || isRoot(r.Filepath) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
@@ -248,6 +262,9 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 	ctx := u.opCtx(r)
 	switch r.Method {
 	case "Setstat":
+		if !u.can(permWrite) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		return nil // chmod/chown/utimes have no S3 equivalent; accept and ignore
 	}
 	if isRoot(r.Filepath) || (r.Method == "Rename" || r.Method == "PosixRename") && isRoot(r.Target) {
@@ -255,14 +272,23 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 	}
 	switch r.Method {
 	case "Mkdir":
+		if !u.can(permWrite) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		k := u.dirKey(r.Filepath) // zero-byte "dir/" marker so empty dirs show up
 		_, err := u.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &u.bucket, Key: &k, Body: strings.NewReader("")})
 		return mapErr(err)
 	case "Remove":
+		if !u.can(permDelete) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		k := u.key(r.Filepath)
 		_, err := u.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &k})
 		return mapErr(err)
 	case "Rmdir":
+		if !u.can(permDelete) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		k := u.dirKey(r.Filepath)
 		out, err := u.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &u.bucket, Prefix: &k, MaxKeys: aws.Int32(2)})
 		if err != nil {
@@ -276,6 +302,9 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 		_, err = u.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &k})
 		return mapErr(err)
 	case "Rename", "PosixRename":
+		if !u.can(permWrite | permDelete) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		src, dst := u.key(r.Filepath), u.key(r.Target)
 		if !u.sess.beginRename(src) {
 			return errShuttingDown
@@ -294,12 +323,20 @@ func (u *userFS) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	ctx := u.opCtx(r)
 	switch r.Method {
 	case "List":
+		if !u.can(permRead) {
+			u.sess.denied(evList, u.bucket, u.dirKey(r.Filepath), sftp.ErrSSHFxPermissionDenied)
+			return nil, sftp.ErrSSHFxPermissionDenied
+		}
 		l, err := u.list(ctx, r.Filepath)
 		if err != nil {
 			return nil, err
 		}
 		return l, nil
 	case "Stat", "Lstat":
+		if !u.can(permRead) {
+			u.sess.denied(evStat, u.bucket, u.key(r.Filepath), sftp.ErrSSHFxPermissionDenied)
+			return nil, sftp.ErrSSHFxPermissionDenied
+		}
 		fi, err := u.stat(ctx, r.Filepath)
 		if err != nil {
 			return nil, err
