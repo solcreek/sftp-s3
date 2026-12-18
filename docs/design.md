@@ -84,9 +84,11 @@ result of a real failure:
   calls or continuous transfers do not trip it, and SSH
   `keepalive@openssh.com` requests (global or channel) are answered and
   refresh the timer. On `SIGTERM`, idle connections are closed immediately
-  while sessions with active file transfers stay open until they finish,
-  followed by a bounded grace window for final SFTP replies; new uploads and
-  downloads are rejected once drain begins, and repeated metadata requests
+  while sessions with active file transfers (and accepted renames) stay open
+  until they finish, followed by a bounded grace window for final SFTP
+  replies; new uploads, downloads, and renames are rejected once drain
+  begins, stalled uploads cancel their S3 requests and abort multipart
+  uploads on disconnect or idle timeout, and repeated metadata requests
   cannot extend the grace window.
 - Connections are capped (`SFTP_MAX_CONNECTIONS`). Excess ones are closed
   at once; the warning is logged at most every 10 s.

@@ -117,6 +117,25 @@ func (s *session) endTransfer() {
 	}
 }
 
+func (s *session) isDraining() bool {
+	if s == nil || s.guard == nil {
+		return false
+	}
+	return s.guard.isDraining()
+}
+
+func (s *session) beginChannelWrite() {
+	if s != nil && s.guard != nil {
+		s.guard.beginChannelWrite()
+	}
+}
+
+func (s *session) endChannelWrite() {
+	if s != nil && s.guard != nil {
+		s.guard.endChannelWrite()
+	}
+}
+
 // end logs session_end.
 func (s *session) end() {
 	if s.guard != nil {

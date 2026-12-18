@@ -52,6 +52,8 @@ func (u *userFS) dirKey(p string) string {
 // store's default. Go augments its built-in types from the host's MIME database.
 func contentType(key string) string { return mime.TypeByExtension(path.Ext(key)) }
 
+const abortMultipartTimeout = 5 * time.Second
+
 var errShuttingDown = errors.New("server is shutting down")
 
 // opCtx returns the session context (canceled on channel/connection close),
@@ -86,18 +88,12 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		u.sess.transfer(evUpload, u.bucket, key, 0, start, sftp.ErrSSHFxOpUnsupported)
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
-	if !u.sess.beginTransfer() {
-		u.sess.transfer(evUpload, u.bucket, key, 0, start, errShuttingDown)
-		return nil, errShuttingDown
-	}
-	admitted := true
-	defer func() {
-		if admitted {
-			u.sess.endTransfer()
-		}
-	}()
 	excl := pflags.Creat && pflags.Excl
 	if excl {
+		if u.sess.isDraining() {
+			u.sess.transfer(evUpload, u.bucket, key, 0, start, errShuttingDown)
+			return nil, errShuttingDown
+		}
 		_, err := u.client.HeadObject(u.opCtx(r), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 		if err == nil {
 			u.sess.transfer(evUpload, u.bucket, key, 0, start, os.ErrExist)
@@ -108,6 +104,10 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 			return nil, err
 		}
 	}
+	if !u.sess.beginTransfer() {
+		u.sess.transfer(evUpload, u.bucket, key, 0, start, errShuttingDown)
+		return nil, errShuttingDown
+	}
 	up := manager.NewUploader(u.client, func(m *manager.Uploader) {
 		m.PartSize = u.partSize
 		m.Concurrency = 4
@@ -117,6 +117,7 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		m.RequestChecksumCalculation = u.client.Options().RequestChecksumCalculation
 	})
 	u.sess.log.Debug("upload start", "bucket", u.bucket, "key", key)
+	uploadCtx := u.opCtx(r)
 	w := newStreamWriter(u.maxReorder, func(body io.Reader) error {
 		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body}
 		if excl {
@@ -125,11 +126,20 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		if t := contentType(key); t != "" {
 			in.ContentType = &t
 		}
-		_, err := up.Upload(context.Background(), in)
+		_, err := up.Upload(uploadCtx, in)
+		if err != nil && uploadCtx.Err() != nil {
+			var mf manager.MultiUploadFailure
+			if errors.As(err, &mf) && mf.UploadID() != "" {
+				abortCtx, cancel := context.WithTimeout(context.Background(), abortMultipartTimeout)
+				defer cancel()
+				_, _ = u.client.AbortMultipartUpload(abortCtx, &s3.AbortMultipartUploadInput{
+					Bucket: &u.bucket, Key: &key, UploadId: aws.String(mf.UploadID()),
+				})
+			}
+		}
 		return err
 	})
 	w.sess = u.sess
-	admitted = false
 	w.finish = func(n int64, err error) {
 		u.sess.endTransfer()
 		u.sess.bytesIn.Add(n)
@@ -151,17 +161,12 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, sftp.ErrSSHFxPermissionDenied)
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	if !u.sess.beginTransfer() {
+	if u.sess.isDraining() {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, errShuttingDown)
 		return nil, errShuttingDown
 	}
-	admitted := true
-	defer func() {
-		if admitted {
-			u.sess.endTransfer()
-		}
-	}()
-	head, err := u.client.HeadObject(u.opCtx(r), &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
+	opCtx := u.opCtx(r)
+	head, err := u.client.HeadObject(opCtx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &key})
 	if err != nil {
 		err = mapErr(err)
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
@@ -173,17 +178,20 @@ func (u *userFS) Fileread(r *sftp.Request) (io.ReaderAt, error) {
 		u.sess.transfer(evDownload, u.bucket, key, 0, start, err)
 		return nil, err
 	}
+	if !u.sess.beginTransfer() {
+		u.sess.transfer(evDownload, u.bucket, key, 0, start, errShuttingDown)
+		return nil, errShuttingDown
+	}
 	size := int64(-1)
 	if head.ContentLength != nil {
 		size = *head.ContentLength
 	}
-	rd := newS3Reader(u.ctx, u.client, u.bucket, key, size, etag, func(n int64, err error) {
+	rd := newS3Reader(opCtx, u.client, u.bucket, key, size, etag, func(n int64, err error) {
 		u.sess.endTransfer()
 		u.sess.bytesOut.Add(n)
 		u.sess.transfer(evDownload, u.bucket, key, n, start, err)
 	})
 	rd.sess = u.sess
-	admitted = false
 	return rd, nil
 }
 
@@ -255,19 +263,24 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 	case "Rename", "PosixRename":
 		// WinSCP/FileZilla upload to "x.filepart" then rename; S3 needs copy+delete.
 		// CopyObject handles objects up to 5 GB.
+		if !u.sess.beginTransfer() {
+			return errShuttingDown
+		}
+		defer u.sess.endTransfer()
+		renameCtx := r.Context()
 		src, dst := u.key(r.Filepath), u.key(r.Target)
 		if src == dst { // the copy could succeed, and the delete below would remove the file
-			_, err := u.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
+			_, err := u.client.HeadObject(renameCtx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
 			return mapErr(err)
 		}
 		in := &s3.CopyObjectInput{Bucket: &u.bucket, Key: &dst, CopySource: aws.String(copySource(u.bucket, src))}
-		if err := u.retype(ctx, in, src, dst); err != nil {
+		if err := u.retype(renameCtx, in, src, dst); err != nil {
 			return mapErr(err)
 		}
-		if _, err := u.client.CopyObject(ctx, in); err != nil {
+		if _, err := u.client.CopyObject(renameCtx, in); err != nil {
 			return mapErr(err)
 		}
-		_, err := u.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &src})
+		_, err := u.client.DeleteObject(renameCtx, &s3.DeleteObjectInput{Bucket: &u.bucket, Key: &src})
 		return mapErr(err)
 	}
 	return sftp.ErrSSHFxOpUnsupported
