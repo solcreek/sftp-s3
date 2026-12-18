@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 )
 
 // streamWriter turns WriteAt calls into a sequential stream consumed by an
@@ -29,6 +30,7 @@ type streamWriter struct {
 	// transfer aborts on client disconnect before Close.
 	finish  func(n int64, err error)
 	onAbort func()
+	closing atomic.Bool
 	sess    *session
 }
 
@@ -104,6 +106,7 @@ func (w *streamWriter) emit(p []byte) error {
 func (w *streamWriter) Close() error {
 	w.sess.beginOp()
 	defer w.sess.endOp()
+	w.closing.Store(true)
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
@@ -129,6 +132,15 @@ func (w *streamWriter) Close() error {
 		w.finish(n, err)
 	}
 	return err
+}
+
+// abortIfNotClosing cancels an in-flight upload on SSH channel EOF without
+// acquiring w.mu (which a blocked WriteAt may hold), while leaving an
+// accepted SSH_FXP_CLOSE untouched.
+func (w *streamWriter) abortIfNotClosing() {
+	if !w.closing.Load() && w.onAbort != nil {
+		w.onAbort()
+	}
 }
 
 // TransferError is called by pkg/sftp when the client disconnects mid-upload.
