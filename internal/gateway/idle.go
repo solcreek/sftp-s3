@@ -23,24 +23,27 @@ const (
 // connGuard tracks one connection's idle timer, active SFTP operations,
 // open file transfers, and graceful-shutdown drain state.
 type connGuard struct {
-	idleTimeout    time.Duration // <= 0 means off
-	drainGrace     time.Duration
-	serverDraining *atomic.Bool // optional shared Server.draining flag
-	chanWrites     atomic.Int32 // active sessionChannel.Write calls
+	idleTimeout     time.Duration // <= 0 means off
+	drainGrace      time.Duration
+	serverDraining  *atomic.Bool // optional shared Server.draining flag
+	chanWrites      atomic.Int32 // active sessionChannel.Write calls
+	activeTransfers atomic.Int32 // active transfers visible to transport reads
 
-	mu         sync.Mutex
-	closer     io.Closer
-	log        *slog.Logger
-	loggedIn   bool
-	transfers  int
-	inFlight   int
-	lastOpEnd  time.Time
-	draining   bool
-	drainArmed bool
-	closed     bool
-	idleTimed  bool // true only when closed by idle timeout (for session_end reason)
-	timer      *time.Timer
-	timerGen   uint64
+	mu             sync.Mutex
+	closer         io.Closer
+	log            *slog.Logger
+	loggedIn       bool
+	transfers      int
+	inFlight       int
+	lastOpEnd      time.Time
+	draining       bool
+	drainArmed     bool
+	closed         bool
+	idleTimed      bool // true only when closed by idle timeout (for session_end reason)
+	shutdownClosed bool // true when closed by shutdown draining
+	finalizable    map[string]struct{}
+	timer          *time.Timer
+	timerGen       uint64
 }
 
 func newConnGuard(nc io.Closer, serverDraining *atomic.Bool, idleTimeout, drainGrace time.Duration) *connGuard {
@@ -107,6 +110,12 @@ func (g *connGuard) idleTimedOut() bool {
 	return g.idleTimed
 }
 
+func (g *connGuard) closedByShutdown() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.shutdownClosed
+}
+
 // touch refreshes the idle timer for an active logged-in session.
 func (g *connGuard) touch() {
 	g.mu.Lock()
@@ -160,16 +169,60 @@ func (g *connGuard) beginTransfer() bool {
 		return false
 	}
 	g.transfers++
+	g.activeTransfers.Add(1)
 	return true
 }
 
 func (g *connGuard) endTransfer() {
 	g.mu.Lock()
 	g.transfers--
+	g.activeTransfers.Add(-1)
 	if !g.closed && g.loggedIn && g.isDrainingLocked() && g.transfers == 0 {
 		g.armDrainGraceLocked(g.drainGrace)
 	}
 	g.mu.Unlock()
+}
+
+// endUpload completes an active upload and, if draining, allows a single
+// follow-up finalization rename of key (for example WinSCP .filepart) within
+// drainGrace.
+func (g *connGuard) endUpload(key string, ok bool) {
+	g.mu.Lock()
+	g.transfers--
+	g.activeTransfers.Add(-1)
+	if !g.closed && g.loggedIn && g.isDrainingLocked() {
+		if ok && key != "" {
+			if g.finalizable == nil {
+				g.finalizable = map[string]struct{}{}
+			}
+			g.finalizable[key] = struct{}{}
+		}
+		if g.transfers == 0 {
+			g.armDrainGraceLocked(g.drainGrace)
+		}
+	}
+	g.mu.Unlock()
+}
+
+// beginRename admits a rename, allowing only a one-shot finalization rename
+// for an upload that finished while draining.
+func (g *connGuard) beginRename(src string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return false
+	}
+	if g.isDrainingLocked() {
+		if _, ok := g.finalizable[src]; !ok {
+			return false
+		}
+		delete(g.finalizable, src)
+		g.drainArmed = false
+		g.stopTimerLocked()
+	}
+	g.transfers++
+	g.activeTransfers.Add(1)
+	return true
 }
 
 // drain starts graceful shutdown on this connection: idle connections (no
@@ -252,8 +305,11 @@ func (g *connGuard) onTimer(gen uint64, reason string) {
 func (g *connGuard) markClosedLocked(reason string) (io.Closer, *slog.Logger, bool) {
 	g.closed = true
 	g.stopTimerLocked()
-	if reason == closeReasonIdle {
+	switch reason {
+	case closeReasonIdle:
 		g.idleTimed = true
+	case closeReasonShutdown:
+		g.shutdownClosed = true
 	}
 	return g.closer, g.log, true
 }
@@ -306,11 +362,20 @@ func (c sessionChannel) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// activityConn wraps the underlying net.Conn so incremental SSH transport writes
-// made while a session channel Write is in progress refresh the idle timer.
+// activityConn wraps the underlying net.Conn so incremental SSH transport
+// reads (while a transfer is open) and writes (while a session channel Write
+// is active) refresh the idle timer.
 type activityConn struct {
 	net.Conn
 	guard *connGuard
+}
+
+func (c activityConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.guard.activeTransfers.Load() > 0 {
+		c.guard.touch()
+	}
+	return n, err
 }
 
 func (c activityConn) Write(p []byte) (int, error) {

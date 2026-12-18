@@ -30,7 +30,8 @@ type userFS struct {
 	partSize   int64
 	maxReorder int64
 	sess       *session        // logs the operations as audit events
-	ctx        context.Context // canceled when the SFTP channel closes
+	ctx        context.Context // canceled on channel EOF/half-close or disconnect
+	connCtx    context.Context // canceled only when channel/connection terminates
 }
 
 // key maps an SFTP path ("/a/b.txt") to an S3 key ("<root>a/b.txt").
@@ -56,13 +57,22 @@ const abortMultipartTimeout = 5 * time.Second
 
 var errShuttingDown = errors.New("server is shutting down")
 
-// opCtx returns the session context (canceled on channel/connection close),
+// opCtx returns the session read context (canceled on channel/connection close),
 // falling back to r.Context() for direct unit calls without an active session.
 func (u *userFS) opCtx(r *sftp.Request) context.Context {
 	if u.ctx != nil {
 		return u.ctx
 	}
 	return r.Context()
+}
+
+// connContext returns the connection-scoped context (survives SSH half-close
+// after SSH_FXP_CLOSE, canceled when the channel/connection closes).
+func (u *userFS) connContext(r *sftp.Request) context.Context {
+	if u.connCtx != nil {
+		return u.connCtx
+	}
+	return u.opCtx(r)
 }
 
 // isRoot reports whether p names the user's root directory, which cannot be
@@ -117,7 +127,7 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		m.RequestChecksumCalculation = u.client.Options().RequestChecksumCalculation
 	})
 	u.sess.log.Debug("upload start", "bucket", u.bucket, "key", key)
-	uploadCtx := u.opCtx(r)
+	uploadCtx, cancelUpload := context.WithCancel(u.connContext(r))
 	w := newStreamWriter(u.maxReorder, func(body io.Reader) error {
 		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &key, Body: body}
 		if excl {
@@ -140,8 +150,10 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 		return err
 	})
 	w.sess = u.sess
+	w.onAbort = cancelUpload
 	w.finish = func(n int64, err error) {
-		u.sess.endTransfer()
+		cancelUpload()
+		u.sess.endUpload(key, err == nil)
 		u.sess.bytesIn.Add(n)
 		u.sess.transfer(evUpload, u.bucket, key, n, start, err)
 	}
@@ -263,12 +275,12 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 	case "Rename", "PosixRename":
 		// WinSCP/FileZilla upload to "x.filepart" then rename; S3 needs copy+delete.
 		// CopyObject handles objects up to 5 GB.
-		if !u.sess.beginTransfer() {
+		src, dst := u.key(r.Filepath), u.key(r.Target)
+		if !u.sess.beginRename(src) {
 			return errShuttingDown
 		}
 		defer u.sess.endTransfer()
-		renameCtx := r.Context()
-		src, dst := u.key(r.Filepath), u.key(r.Target)
+		renameCtx := u.connContext(r)
 		if src == dst { // the copy could succeed, and the delete below would remove the file
 			_, err := u.client.HeadObject(renameCtx, &s3.HeadObjectInput{Bucket: &u.bucket, Key: &src})
 			return mapErr(err)

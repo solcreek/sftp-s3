@@ -25,9 +25,11 @@ type streamWriter struct {
 	closed   bool
 
 	// finish, if set, is called once the upload has ended, with the bytes
-	// streamed to it and Close's error.
-	finish func(n int64, err error)
-	sess   *session
+	// streamed to it and Close's error. onAbort, if set, is called when the
+	// transfer aborts on client disconnect before Close.
+	finish  func(n int64, err error)
+	onAbort func()
+	sess    *session
 }
 
 func newStreamWriter(max int64, upload func(io.Reader) error) *streamWriter {
@@ -135,6 +137,10 @@ func (w *streamWriter) TransferError(err error) {
 	if w.failed == nil {
 		w.failed = fmt.Errorf("transfer aborted: %w", err)
 	}
+	abort := w.onAbort
 	w.mu.Unlock()
+	if abort != nil {
+		abort()
+	}
 	w.Close()
 }
