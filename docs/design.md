@@ -24,8 +24,10 @@ touches local disk.
   be sized from that.
 - **Downloads** use ranged GETs in 4 MiB windows.
 - **Directories** are prefixes. `mkdir` writes a zero-byte `dir/` marker so
-  that empty directories show up; listing treats both common prefixes and
-  markers as directories.
+  that empty directories show up; listing streams lazily one
+  `ListObjectsV2` page at a time rather than buffering every page in
+  memory, and treats both common prefixes and markers as directories
+  deduplicated across page boundaries.
 - **Rename** reads the source headers with `HeadObject`, then copies and
   deletes: objects up to 5 GiB use a single `CopyObject`, while larger
   objects use parallel multipart copy (`CreateMultipartUpload`, ranged
