@@ -151,7 +151,9 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	})
 	w.sess = u.sess
 	w.onAbort = cancelUpload
+	stopEOF := context.AfterFunc(u.opCtx(r), w.abortIfNotClosing)
 	w.finish = func(n int64, err error) {
+		stopEOF()
 		cancelUpload()
 		u.sess.endUpload(key, err == nil)
 		u.sess.bytesIn.Add(n)

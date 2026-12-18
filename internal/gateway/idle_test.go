@@ -1264,7 +1264,7 @@ func TestIdleTimeoutCancelsStalledS3UploadAndAbortsMultipart(t *testing.T) {
 	aborted := make(chan struct{}, 1)
 	doneTest := make(chan struct{})
 	stopHandlers := sync.OnceFunc(func() { close(doneTest) })
-	t.Cleanup(stopHandlers)
+	defer stopHandlers()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") != "" {
 			// Drain the part body first so net/http starts its background read
@@ -1586,6 +1586,102 @@ func TestUploadSurvivesHalfCloseAfterFXPClose(t *testing.T) {
 	}
 	if body, ok := e.object("alice/halfclose.bin"); !ok || string(body) != "hello-halfclose" {
 		t.Fatalf("uploaded object = (%v, %q), want %q", ok, body, "hello-halfclose")
+	}
+}
+
+func TestHalfCloseCancelsUnfinishedUpload(t *testing.T) {
+	backend := s3mem.New()
+	if err := backend.CreateBucket(testBucket); err != nil {
+		t.Fatal(err)
+	}
+	handler := gofakes3.New(backend).Server()
+	inPart := make(chan struct{}, 1)
+	partCanceled := make(chan struct{}, 1)
+	aborted := make(chan struct{}, 1)
+	doneTest := make(chan struct{})
+	stopHandlers := sync.OnceFunc(func() { close(doneTest) })
+	defer stopHandlers()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Query().Get("partNumber") != "" {
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case inPart <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				select {
+				case partCanceled <- struct{}{}:
+				default:
+				}
+			case <-doneTest:
+			}
+			return
+		}
+		if r.Method == http.MethodDelete && r.URL.Query().Get("uploadId") != "" {
+			handler.ServeHTTP(w, r)
+			select {
+			case aborted <- struct{}{}:
+			default:
+			}
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	e := newEnv(t, func(c *Config) {
+		c.Client = testS3Client(srv.URL)
+		c.Bucket = testBucket
+		c.Prefix = ""
+		c.IdleTimeout = time.Hour
+		c.PartSize = 5 << 20
+	})
+	conn, err := e.sshDial("alice", "alice-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c, err := sftp.NewClient(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := c.Create("aborted-halfclose.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 32*1024)
+	for written := 0; written <= 5<<20; {
+		n, err := f.Write(chunk)
+		if err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+		written += n
+	}
+
+	select {
+	case <-inPart:
+	case <-time.After(5 * time.Second):
+		t.Fatal("multipart upload did not reach S3 UploadPart")
+	}
+
+	// Close only the SFTP channel (SSH half-close) WITHOUT closing f and
+	// while keeping the underlying SSH TCP connection open.
+	c.Close()
+
+	select {
+	case <-partCanceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("unfinished upload was not canceled on SSH channel half-close")
+	}
+	select {
+	case <-aborted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("multipart upload was not aborted on SSH channel half-close")
+	}
+	if _, ok := e.object("alice/aborted-halfclose.bin"); ok {
+		t.Fatal("aborted half-close upload left an object in S3")
 	}
 }
 
