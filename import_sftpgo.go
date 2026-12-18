@@ -79,6 +79,7 @@ type importedUser struct {
 	PublicKeys   []string `json:"public_keys,omitempty"`
 	Bucket       string   `json:"bucket"`
 	Prefix       string   `json:"prefix"`
+	Permissions  []string `json:"permissions,omitempty"`
 }
 
 type importedFile struct {
@@ -236,6 +237,11 @@ func convertSFTPGoUser(su sftpgoUser, warn io.Writer) (importedUser, bool) {
 	if u.PasswordHash == "" && len(u.PublicKeys) == 0 {
 		return skip("no usable password or public key")
 	}
+	mappedPerms, permWarnings, ok := mapSFTPGoPermissions(su.Permissions)
+	if !ok {
+		return skip("no usable SFTP permissions in SFTPGo")
+	}
+	u.Permissions = mappedPerms
 	if err := checkImported(u); err != nil {
 		return skip(err.Error())
 	}
@@ -253,8 +259,8 @@ func convertSFTPGoUser(su sftpgoUser, warn io.Writer) (importedUser, bool) {
 	if len(su.Filters.AllowedIP) > 0 || len(su.Filters.DeniedIP) > 0 {
 		note("IP filters not carried over; the user can log in from any address")
 	}
-	if !fullAccess(su.Permissions) {
-		note("permissions other than full access not carried over; the user gets full access to their prefix")
+	for _, w := range permWarnings {
+		note("%s", w)
 	}
 	if len(groups) > 0 {
 		note("member of groups %s; settings from groups not carried over", strings.Join(groups, ", "))
@@ -293,11 +299,76 @@ func isBcrypt(s string) bool {
 	return err == nil
 }
 
-// fullAccess reports whether SFTPGo permissions grant everything everywhere,
-// which is all the gateway offers.
-func fullAccess(perms map[string][]string) bool {
-	all := perms["/"]
-	return len(perms) == 1 && len(all) == 1 && all[0] == "*"
+// mapSFTPGoPermissions translates SFTPGo's "/" permissions into sftp-s3's
+// read/write/delete permissions (nil when full access), returning warnings for
+// per-path overrides or approximations and false when the user has no usable
+// root permissions.
+func mapSFTPGoPermissions(perms map[string][]string) (mapped []string, warnings []string, ok bool) {
+	var extraPaths []string
+	for p := range perms {
+		if p != "/" {
+			extraPaths = append(extraPaths, p)
+		}
+	}
+	if len(extraPaths) > 0 {
+		slices.Sort(extraPaths)
+		warnings = append(warnings, fmt.Sprintf("per-path permissions not carried over (%s); only \"/\" permissions apply", strings.Join(extraPaths, ", ")))
+	}
+	root := perms["/"]
+	have := make(map[string]bool, len(root))
+	for _, p := range root {
+		have[p] = true
+	}
+	if have["*"] {
+		return nil, warnings, true
+	}
+
+	wantRead := have["list"] || have["download"]
+	wantWrite := have["upload"] || have["create_dirs"]
+	wantDelete := have["delete"] || have["delete_files"] || have["delete_dirs"] ||
+		have["overwrite"] || have["rename"] || have["rename_files"] || have["rename_dirs"]
+	if wantRead {
+		mapped = append(mapped, "read")
+	}
+	if wantWrite {
+		mapped = append(mapped, "write")
+	}
+	if wantDelete {
+		mapped = append(mapped, "delete")
+	}
+	if len(mapped) == 0 {
+		return nil, nil, false
+	}
+
+	var hasUnknown bool
+	for k := range have {
+		switch k {
+		case "list", "download", "upload", "create_dirs",
+			"delete", "delete_files", "delete_dirs",
+			"overwrite", "rename", "rename_files", "rename_dirs",
+			"chmod", "chown", "chtimes":
+		default:
+			hasUnknown = true
+		}
+	}
+	readExact := !wantRead || (have["list"] && have["download"])
+	writeExact := !wantWrite || (have["upload"] && have["create_dirs"])
+	delBoth := have["delete"] || (have["delete_files"] && have["delete_dirs"])
+	renBoth := have["rename"] || (have["rename_files"] && have["rename_dirs"])
+	deleteExact := !wantDelete || (delBoth && (!wantWrite && !have["overwrite"] && !have["rename"] && !have["rename_files"] && !have["rename_dirs"] || wantWrite && have["overwrite"] && renBoth))
+	exact := readExact && writeExact && deleteExact && !hasUnknown
+
+	if wantRead && wantWrite && wantDelete {
+		mapped = nil
+	}
+	if !exact {
+		got := "full access"
+		if len(mapped) > 0 {
+			got = strings.Join(mapped, ", ")
+		}
+		warnings = append(warnings, fmt.Sprintf("permissions on \"/\" (%s) mapped to %s", strings.Join(root, ", "), got))
+	}
+	return mapped, warnings, true
 }
 
 // warnSplit warns when imported users are spread over several values of
