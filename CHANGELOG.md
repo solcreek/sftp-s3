@@ -35,6 +35,11 @@ break configuration.
   `keepalive@openssh.com` requests, logging `reason=idle_timeout` on
   `session_end`. Graceful shutdown (`SIGTERM`) now closes idle connections at
   once while letting active uploads and downloads finish.
+- Renaming objects larger than 5 GiB now uses S3 multipart copy
+  (`CreateMultipartUpload`, parallel `UploadPartCopy`, and
+  `CompleteMultipartUpload`), removing the 5 GiB rename limit while keeping
+  headers, metadata, and target `Content-Type`, and aborting on error without
+  deleting the source.
 
 ## 0.2.3 — 2026-12-14
 

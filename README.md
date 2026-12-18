@@ -425,7 +425,7 @@ delete the dump when done.
 ## Supported operations
 
 put, get (with random-access reads), ls, stat, mkdir, rmdir (empty
-directories only), rm, rename (up to 5 GB), exclusive create
+directories only), rm, rename, exclusive create
 (`O_CREATE|O_EXCL`, failing if the file already exists), and
 chmod/chown/touch (accepted and ignored).
 
