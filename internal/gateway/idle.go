@@ -4,16 +4,17 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
 
 const (
-	defaultIdleTimeout   = 15 * time.Minute
-	defaultDrainGrace    = time.Second
-	maxChannelWriteChunk = 16 << 10
+	defaultIdleTimeout = 15 * time.Minute
+	defaultDrainGrace  = time.Second
 
 	closeReasonIdle     = "idle_timeout"
 	closeReasonShutdown = "shutdown"
@@ -22,8 +23,10 @@ const (
 // connGuard tracks one connection's idle timer, active SFTP operations,
 // open file transfers, and graceful-shutdown drain state.
 type connGuard struct {
-	idleTimeout time.Duration // <= 0 means off
-	drainGrace  time.Duration
+	idleTimeout    time.Duration // <= 0 means off
+	drainGrace     time.Duration
+	serverDraining *atomic.Bool // optional shared Server.draining flag
+	chanWrites     atomic.Int32 // active sessionChannel.Write calls
 
 	mu         sync.Mutex
 	closer     io.Closer
@@ -40,20 +43,34 @@ type connGuard struct {
 	timerGen   uint64
 }
 
-func newConnGuard(nc io.Closer, idleTimeout, drainGrace time.Duration) *connGuard {
+func newConnGuard(nc io.Closer, serverDraining *atomic.Bool, idleTimeout, drainGrace time.Duration) *connGuard {
 	return &connGuard{
-		closer:      nc,
-		idleTimeout: idleTimeout,
-		drainGrace:  drainGrace,
+		closer:         nc,
+		serverDraining: serverDraining,
+		idleTimeout:    idleTimeout,
+		drainGrace:     drainGrace,
 	}
 }
+
+func (g *connGuard) isDrainingLocked() bool {
+	return g.draining || (g.serverDraining != nil && g.serverDraining.Load())
+}
+
+func (g *connGuard) isDraining() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.isDrainingLocked()
+}
+
+func (g *connGuard) beginChannelWrite() { g.chanWrites.Add(1) }
+func (g *connGuard) endChannelWrite()   { g.chanWrites.Add(-1) }
 
 // activate switches the guard from pre-login to logged-in mode using the SSH
 // connection and session logger, and arms the idle timer if enabled. It returns
 // false if the connection was already closed or draining began concurrently.
 func (g *connGuard) activate(sc io.Closer, log *slog.Logger) bool {
 	g.mu.Lock()
-	if g.closed || g.draining {
+	if g.closed || g.isDrainingLocked() {
 		var closeNow bool
 		if !g.closed {
 			g.closed = true
@@ -125,7 +142,7 @@ func (g *connGuard) endOp() {
 		g.mu.Unlock()
 		return
 	}
-	if g.draining && g.transfers == 0 {
+	if g.isDrainingLocked() && g.transfers == 0 {
 		g.armDrainGraceLocked(g.drainGrace)
 		g.mu.Unlock()
 		return
@@ -139,7 +156,7 @@ func (g *connGuard) endOp() {
 func (g *connGuard) beginTransfer() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.draining || g.closed {
+	if g.closed || g.isDrainingLocked() {
 		return false
 	}
 	g.transfers++
@@ -149,7 +166,7 @@ func (g *connGuard) beginTransfer() bool {
 func (g *connGuard) endTransfer() {
 	g.mu.Lock()
 	g.transfers--
-	if !g.closed && g.loggedIn && g.draining && g.transfers == 0 {
+	if !g.closed && g.loggedIn && g.isDrainingLocked() && g.transfers == 0 {
 		g.armDrainGraceLocked(g.drainGrace)
 	}
 	g.mu.Unlock()
@@ -289,25 +306,27 @@ func (c sessionChannel) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// activityConn wraps the underlying net.Conn so incremental SSH transport writes
+// made while a session channel Write is in progress refresh the idle timer.
+type activityConn struct {
+	net.Conn
+	guard *connGuard
+}
+
+func (c activityConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && c.guard.chanWrites.Load() > 0 {
+		c.guard.touch()
+	}
+	return n, err
+}
+
 func (c sessionChannel) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return c.ReadWriteCloser.Write(p)
+	c.sess.beginChannelWrite()
+	defer c.sess.endChannelWrite()
+	n, err := c.ReadWriteCloser.Write(p)
+	if n > 0 {
+		c.sess.touch()
 	}
-	var total int
-	for len(p) > 0 {
-		chunk := p[:min(len(p), maxChannelWriteChunk)]
-		n, err := c.ReadWriteCloser.Write(chunk)
-		total += n
-		if n > 0 {
-			c.sess.touch()
-		}
-		if err != nil {
-			return total, err
-		}
-		if n < len(chunk) {
-			return total, io.ErrShortWrite
-		}
-		p = p[n:]
-	}
-	return total, nil
+	return n, err
 }

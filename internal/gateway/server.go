@@ -101,7 +101,7 @@ type Server struct {
 	serving atomic.Bool // Serve is accepting connections
 
 	mu       sync.Mutex
-	draining bool
+	draining atomic.Bool
 	conns    map[*connGuard]struct{}
 }
 
@@ -219,10 +219,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	defer s.wg.Wait()
 	defer s.beginDrain()
 	s.mu.Lock()
-	s.draining = false
+	s.draining.Store(false)
 	s.mu.Unlock()
 	s.serving.Store(true)
-	defer s.serving.Store(false) // runs before beginDrain and wg.Wait above
 	var rejected int
 	var lastWarn time.Time
 	for {
@@ -260,7 +259,7 @@ func (s *Server) Serve(ln net.Listener) error {
 func (s *Server) register(g *connGuard) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.draining {
+	if s.draining.Load() {
 		return false
 	}
 	s.conns[g] = struct{}{}
@@ -275,12 +274,13 @@ func (s *Server) unregister(g *connGuard) {
 
 func (s *Server) beginDrain() {
 	s.mu.Lock()
-	s.draining = true
+	s.draining.Store(true)
 	guards := make([]*connGuard, 0, len(s.conns))
 	for g := range s.conns {
 		guards = append(guards, g)
 	}
 	s.mu.Unlock()
+	s.serving.Store(false) // happens-after draining.Store(true)
 	for _, g := range guards {
 		g.drain()
 	}
@@ -288,7 +288,7 @@ func (s *Server) beginDrain() {
 
 func (s *Server) handleConn(nc net.Conn) {
 	defer nc.Close()
-	g := newConnGuard(nc, s.cfg.IdleTimeout, s.cfg.drainGrace)
+	g := newConnGuard(nc, &s.draining, s.cfg.IdleTimeout, s.cfg.drainGrace)
 	if !s.register(g) {
 		return
 	}
@@ -313,7 +313,7 @@ func (s *Server) handleConn(nc net.Conn) {
 	}
 	log := slog.With("session", newSessionID(), "remote", remote)
 	sshCfg, authDone := s.watchAuth(nc.RemoteAddr(), log)
-	sc, chans, reqs, err := ssh.NewServerConn(nc, sshCfg)
+	sc, chans, reqs, err := ssh.NewServerConn(activityConn{Conn: nc, guard: g}, sshCfg)
 	authDone(err)
 	if err != nil {
 		log.Log(context.Background(), handshakeLogLevel(err), "handshake failed", "err", err)
