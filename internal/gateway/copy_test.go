@@ -259,6 +259,31 @@ func TestMultipartCopyRenameErrorsAbortAndKeepSource(t *testing.T) {
 		}
 	}
 
+	t.Run("missing_source_etag_rejected", func(t *testing.T) {
+		var created atomic.Int32
+		e, c, aborts := setup(t, func(w http.ResponseWriter, r *http.Request) bool {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", "25")
+				w.WriteHeader(http.StatusOK)
+				return true
+			}
+			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
+				created.Add(1)
+			}
+			return false
+		})
+		if err := c.Rename("/src.bin", "/dst.bin"); err == nil {
+			t.Fatal("Rename succeeded despite missing source ETag")
+		}
+		if created.Load() != 0 {
+			t.Fatalf("CreateMultipartUpload calls = %d, want 0", created.Load())
+		}
+		if aborts.Load() != 0 {
+			t.Fatalf("AbortMultipartUpload calls = %d, want 0", aborts.Load())
+		}
+		assertSourceIntact(t, e)
+	})
+
 	t.Run("create_multipart_upload_error", func(t *testing.T) {
 		e, c, _ := setup(t, func(w http.ResponseWriter, r *http.Request) bool {
 			if r.Method == http.MethodPost && r.URL.Query().Has("uploads") {
