@@ -102,7 +102,7 @@ func TestParseUsersJSON(t *testing.T) {
 	key, pub := authorizedKey(t, "bob@laptop")
 	in := `{"users": [
 	  {"username": "alice", "password_hash": "` + testHash + `", "bucket": "alpha", "prefix": ""},
-	  {"username": "bob", "public_keys": ["` + key + `"], "permissions": ["read"]},
+	  {"username": "bob", "public_keys": ["` + key + `"], "permissions": ["read"], "allowed_ips": ["203.0.113.0/24", "2001:db8::1"]},
 	  {"username": "carol", "password_hash": "` + testHash + `", "prefix": "in/coming/", "permissions": ["write"]},
 	  {"username": "john.doe@example.com", "password_hash": "` + testHash + `", "bucket": "beta", "permissions": ["read", "write"]}
 	]}`
@@ -136,6 +136,17 @@ func TestParseUsersJSON(t *testing.T) {
 			t.Errorf("%s: permissions = %#v, want %#v", name, users[name].Permissions, wp)
 		}
 	}
+	wantIPs := map[string][]string{
+		"alice":                nil,
+		"bob":                  {"203.0.113.0/24", "2001:db8::1"},
+		"carol":                nil,
+		"john.doe@example.com": nil,
+	}
+	for name, wip := range wantIPs {
+		if !slices.Equal(users[name].AllowedIPs, wip) || (users[name].AllowedIPs == nil) != (wip == nil) {
+			t.Errorf("%s: allowed_ips = %#v, want %#v", name, users[name].AllowedIPs, wip)
+		}
+	}
 	if users["alice"].PasswordHash != testHash || users["alice"].Password != "" {
 		t.Errorf("alice's hash not carried over")
 	}
@@ -166,6 +177,10 @@ func TestParseUsersJSONErrors(t *testing.T) {
 		user(`"username": "a", "permissions": "read", ` + h):                      "users file:",
 		user(`"username": "a", "permissions": ["admin"], ` + h):                   "unknown permission",
 		user(`"username": "a", "permissions": ["read", "read"], ` + h):            "duplicate permission",
+		user(`"username": "a", "allowed_ips": [], ` + h):                          "must not be empty",
+		user(`"username": "a", "allowed_ips": null, ` + h):                        "must not be null",
+		user(`"username": "a", "allowed_ips": "203.0.113.1", ` + h):               "users file:",
+		user(`"username": "a", "allowed_ips": ["not-an-ip"], ` + h):               "invalid allowed IP",
 		`{"users": [{"username": "a", ` + h + `}, {"username": "a", ` + h + `}]}`: "listed twice",
 	} {
 		_, err := loadUsers(in, "default", "")

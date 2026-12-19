@@ -88,21 +88,27 @@ func TestLoadConfig(t *testing.T) {
 	if opts.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenRequired {
 		t.Fatal("custom endpoint did not get compatible checksum mode")
 	}
-	if cfg.PartSize != 0 || cfg.IdleTimeout != 0 {
-		t.Fatalf("PartSize = %d, IdleTimeout = %v; want 0 (gateway defaults)", cfg.PartSize, cfg.IdleTimeout)
+	if cfg.PartSize != 0 || cfg.IdleTimeout != 0 || cfg.MaxConnsPerUser != 0 {
+		t.Fatalf("PartSize = %d, IdleTimeout = %v, MaxConnsPerUser = %d; want 0 (gateway defaults)", cfg.PartSize, cfg.IdleTimeout, cfg.MaxConnsPerUser)
 	}
 
 	cfg, err = loadConfig(context.Background(), envMap(map[string]string{
 		"S3_BUCKET": "b", "SFTP_USERS": "a:b", "S3_ENDPOINT": "https://x.example",
 		"S3_REGION": "auto", "S3_PATH_STYLE": "false", "S3_CHECKSUM": "when_supported", "S3_PART_SIZE_MB": "16",
-		"SFTP_MAX_CONNECTIONS": "4", "SFTP_IDLE_TIMEOUT": "10m", "SFTP_PROXY_PROTOCOL": "on",
+		"SFTP_MAX_CONNECTIONS": "4", "SFTP_MAX_CONNECTIONS_PER_USER": "2", "SFTP_IDLE_TIMEOUT": "10m", "SFTP_PROXY_PROTOCOL": "on",
 	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if o := cfg.Client.Options(); o.Region != "auto" || o.UsePathStyle ||
-		o.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenSupported || cfg.PartSize != 16<<20 || cfg.MaxConns != 4 || cfg.IdleTimeout != 10*time.Minute || !cfg.ProxyProtocol {
-		t.Fatalf("overrides not applied: region %q path %v checksum %v part %d idle %v", o.Region, o.UsePathStyle, o.RequestChecksumCalculation, cfg.PartSize, cfg.IdleTimeout)
+		o.RequestChecksumCalculation != aws.RequestChecksumCalculationWhenSupported || cfg.PartSize != 16<<20 || cfg.MaxConns != 4 || cfg.MaxConnsPerUser != 2 || cfg.IdleTimeout != 10*time.Minute || !cfg.ProxyProtocol {
+		t.Fatalf("overrides not applied: region %q path %v checksum %v part %d maxConnsPerUser %d idle %v", o.Region, o.UsePathStyle, o.RequestChecksumCalculation, cfg.PartSize, cfg.MaxConnsPerUser, cfg.IdleTimeout)
+	}
+	cfg, err = loadConfig(context.Background(), envMap(map[string]string{
+		"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS_PER_USER": "0",
+	}))
+	if err != nil || cfg.MaxConnsPerUser != 0 {
+		t.Fatalf("SFTP_MAX_CONNECTIONS_PER_USER=0: %d, err %v", cfg.MaxConnsPerUser, err)
 	}
 
 	for _, off := range []string{"0", "0s"} {
@@ -179,6 +185,9 @@ func TestLoadConfigErrors(t *testing.T) {
 		{"part size not a number", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "S3_PART_SIZE_MB": "8M"}, "S3_PART_SIZE_MB"},
 		{"zero connections", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS": "0"}, "SFTP_MAX_CONNECTIONS"},
 		{"connections not a number", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS": "many"}, "SFTP_MAX_CONNECTIONS"},
+		{"negative per-user connections", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS_PER_USER": "-1"}, "SFTP_MAX_CONNECTIONS_PER_USER"},
+		{"per-user connections too high", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS_PER_USER": "10001"}, "SFTP_MAX_CONNECTIONS_PER_USER"},
+		{"per-user connections not a number", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_MAX_CONNECTIONS_PER_USER": "many"}, "SFTP_MAX_CONNECTIONS_PER_USER"},
 		{"idle timeout too short", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "500ms"}, "SFTP_IDLE_TIMEOUT"},
 		{"idle timeout negative", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "-5s"}, "SFTP_IDLE_TIMEOUT"},
 		{"idle timeout invalid", map[string]string{"S3_BUCKET": "b", "SFTP_USERS": "a:b", "SFTP_IDLE_TIMEOUT": "soon"}, "SFTP_IDLE_TIMEOUT"},

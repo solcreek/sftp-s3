@@ -35,28 +35,30 @@ func loadUsers(s, bucket, prefix string) (map[string]gateway.User, error) {
 // bucket defaults to S3_BUCKET. An absent prefix means <S3_PREFIX><name>/,
 // as for line-format users; "" is the bucket root; otherwise it ends in "/".
 // An absent permissions field grants full access (read, write, delete).
+// An absent allowed_ips field allows logins from any IP address.
 type usersFile struct {
 	Users []jsonUser `json:"users"`
 }
 
 type jsonUser struct {
-	Username     string    `json:"username"`
-	PasswordHash string    `json:"password_hash"`
-	PublicKeys   []string  `json:"public_keys"`
-	Bucket       string    `json:"bucket"`
-	Prefix       *string   `json:"prefix"`
-	Permissions  jsonPerms `json:"permissions"`
+	Username     string         `json:"username"`
+	PasswordHash string         `json:"password_hash"`
+	PublicKeys   []string       `json:"public_keys"`
+	Bucket       string         `json:"bucket"`
+	Prefix       *string        `json:"prefix"`
+	Permissions  jsonStringList `json:"permissions"`
+	AllowedIPs   jsonStringList `json:"allowed_ips"`
 	// Password is only recognized to refuse it with a useful message.
 	Password string `json:"password"`
 }
 
-type jsonPerms struct {
+type jsonStringList struct {
 	set    bool
 	isNull bool
 	list   []string
 }
 
-func (p *jsonPerms) UnmarshalJSON(data []byte) error {
+func (p *jsonStringList) UnmarshalJSON(data []byte) error {
 	p.set = true
 	if string(bytes.TrimSpace(data)) == "null" {
 		p.isNull = true
@@ -126,6 +128,15 @@ func parseUsersJSON(data []byte, bucket, prefix string) (map[string]gateway.User
 				return nil, fmt.Errorf("%s: %w", where, err)
 			}
 			u.Permissions = ju.Permissions.list
+		}
+		if ju.AllowedIPs.set {
+			if ju.AllowedIPs.isNull {
+				return nil, fmt.Errorf("%s: allowed_ips must not be null (omit the field to allow any IP)", where)
+			}
+			if err := gateway.ValidateAllowedIPs(ju.AllowedIPs.list); err != nil {
+				return nil, fmt.Errorf("%s: %w", where, err)
+			}
+			u.AllowedIPs = ju.AllowedIPs.list
 		}
 		users[name] = u
 	}
