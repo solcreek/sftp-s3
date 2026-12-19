@@ -180,6 +180,8 @@ func (s *session) denied(event, bucket, key string, err error) {
 var (
 	errUnknownUser   = errors.New("unknown user")
 	errWrongPassword = errors.New("wrong password")
+	errIPNotAllowed  = errors.New("ip not allowed")
+	errConnLimit     = errors.New("connection limit")
 )
 
 // failReason is the reason login_failed gives for a rejected password.
@@ -187,6 +189,10 @@ func failReason(err error) string {
 	switch {
 	case errors.Is(err, errBanned):
 		return "banned"
+	case errors.Is(err, errIPNotAllowed):
+		return "ip not allowed"
+	case errors.Is(err, errConnLimit):
+		return "connection limit"
 	case errors.Is(err, errUnknownUser):
 		return "unknown user"
 	}
