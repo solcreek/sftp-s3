@@ -20,7 +20,7 @@ import (
 var (
 	loginMethods  = [...]string{"password", "publickey", "keyboard-interactive", "other"}
 	failReasons   = [...]string{"unknown user", "wrong password", "banned", "no accepted method", "no accepted key", "other"}
-	opEvents      = [...]string{evUpload, evDownload, evMkdir, evRemove, evRmdir, evRename, evSetstat}
+	opEvents      = [...]string{evUpload, evDownload, evMkdir, evRemove, evRmdir, evRename, evSetstat, evList, evStat}
 	opResults     = [...]string{"ok", "failed"}
 	rejectReasons = [...]string{"limit", "banned"}
 )
@@ -130,7 +130,7 @@ func (s *Server) WriteMetrics(w io.Writer) error {
 		e.sample("sftp_s3_login_failures_total", m.loginFailures[i].Load(), "reason", v)
 	}
 
-	e.family("sftp_s3_operations_total", "counter", "File operations (audit events upload, download, mkdir, remove, rmdir, rename, setstat), by op and result.")
+	e.family("sftp_s3_operations_total", "counter", "File operations (audit events upload, download, mkdir, remove, rmdir, rename, setstat, list, stat), by op and result.")
 	for i, op := range opEvents {
 		for j, r := range opResults {
 			e.sample("sftp_s3_operations_total", m.ops[i][j].Load(), "op", op, "result", r)
