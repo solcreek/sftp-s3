@@ -597,3 +597,155 @@ func TestWrongPasswordThenPublicKeyPolicyDenial(t *testing.T) {
 		}
 	})
 }
+
+type reloadPauseSigner struct {
+	signer ssh.Signer
+	onSign func()
+}
+
+func (r *reloadPauseSigner) PublicKey() ssh.PublicKey { return r.signer.PublicKey() }
+
+func (r *reloadPauseSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	if r.onSign != nil {
+		r.onSign()
+	}
+	return r.signer.Sign(rand, data)
+}
+
+func TestPublicKeyReloadBetweenOfferAndSign(t *testing.T) {
+	aliceKey := newKey(t)
+	otherKey := newKey(t)
+
+	runReloadCase := func(t *testing.T, newUser User, wantReason string) {
+		t.Helper()
+		logs := captureJSON(t)
+		e := newEnv(t, func(c *Config) {
+			c.drainGrace = 20 * time.Millisecond
+			c.ProxyProtocol = true
+			c.Users = map[string]User{
+				"alice": {
+					Keys:       []ssh.PublicKey{aliceKey.PublicKey()},
+					AllowedIPs: []string{"203.0.113.0/24"},
+				},
+			}
+		})
+
+		signStarted := make(chan struct{})
+		resumeSign := make(chan struct{})
+		var resumeOnce sync.Once
+		resume := func() { resumeOnce.Do(func() { close(resumeSign) }) }
+		defer resume()
+
+		pauseSigner := &reloadPauseSigner{
+			signer: aliceKey,
+			onSign: func() {
+				close(signStarted)
+				<-resumeSign
+			},
+		}
+
+		dialErr := make(chan error, 1)
+		go func() {
+			c, err := dialProxyAuths(t, e.addr, e.hostPK, "alice", proxyHeader(t, 1, "203.0.113.5:2222"), ssh.PublicKeys(pauseSigner))
+			if c != nil {
+				c.Close()
+			}
+			dialErr <- err
+		}()
+
+		select {
+		case <-signStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("signer was not invoked after PK_OK")
+		}
+
+		if err := e.srv.SetUsers(map[string]User{"alice": newUser}); err != nil {
+			t.Fatal(err)
+		}
+		resume()
+
+		if err := <-dialErr; err == nil {
+			t.Fatal("login succeeded despite policy change between PK_OK and signature verification")
+		}
+		evs := stopAndCollect(t, e, logs)
+		var matched bool
+		for _, ev := range evs {
+			if ev["audit"] == evLoginFailed && ev["method"] == "publickey" && ev["reason"] == wantReason {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Fatalf("want login_failed(method=publickey, reason=%q), got %v", wantReason, evs)
+		}
+	}
+
+	t.Run("allowlist_tightened", func(t *testing.T) {
+		runReloadCase(t, User{
+			Keys:       []ssh.PublicKey{aliceKey.PublicKey()},
+			AllowedIPs: []string{"198.51.100.0/24"},
+		}, "ip not allowed")
+	})
+
+	t.Run("key_revoked", func(t *testing.T) {
+		runReloadCase(t, User{
+			Keys:       []ssh.PublicKey{otherKey.PublicKey()},
+			AllowedIPs: []string{"203.0.113.0/24"},
+		}, "no accepted key")
+	})
+}
+
+func TestConnLimitPasswordDelay(t *testing.T) {
+	const delay = 200 * time.Millisecond
+	aliceKey := newKey(t)
+	e := newEnv(t, func(c *Config) {
+		c.drainGrace = 20 * time.Millisecond
+		c.AuthFailDelay = delay
+		c.MaxConnsPerUser = 1
+		c.Users = map[string]User{
+			"alice": {
+				Password: "alice-pw",
+				Keys:     []ssh.PublicKey{aliceKey.PublicKey()},
+			},
+		}
+	})
+
+	held, err := e.sshDial("alice", "alice-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	start := time.Now()
+	if c, err := e.sshDial("alice", "alice-pw"); err == nil {
+		c.Close()
+		t.Fatal("password login exceeded MaxConnsPerUser=1")
+	}
+	if took := time.Since(start); took < delay {
+		t.Fatalf("password connection-limit rejection took %v, want at least %v", took, delay)
+	}
+
+	start = time.Now()
+	if c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+		User: "alice",
+		Auth: []ssh.AuthMethod{ssh.KeyboardInteractive(func(_, _ string, _ []string, _ []bool) ([]string, error) {
+			return []string{"alice-pw"}, nil
+		})},
+		HostKeyCallback: ssh.FixedHostKey(e.hostPK),
+		Timeout:         5 * time.Second,
+	}); err == nil {
+		c.Close()
+		t.Fatal("keyboard-interactive login exceeded MaxConnsPerUser=1")
+	}
+	if took := time.Since(start); took < delay {
+		t.Fatalf("keyboard-interactive connection-limit rejection took %v, want at least %v", took, delay)
+	}
+
+	start = time.Now()
+	if c, err := e.sshDialKey("alice", aliceKey); err == nil {
+		c.Close()
+		t.Fatal("publickey login exceeded MaxConnsPerUser=1")
+	}
+	if took := time.Since(start); took >= delay {
+		t.Fatalf("publickey connection-limit rejection took %v, should not incur AuthFailDelay (%v)", took, delay)
+	}
+}

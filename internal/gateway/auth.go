@@ -254,12 +254,11 @@ func (a authenticator) grant(name string, u User, ext map[string]string) *ssh.Pe
 
 // Permissions.Extensions keys set by the authenticator.
 const (
-	extBucket     = "sftp-s3-bucket"
-	extRoot       = "sftp-s3-root"
-	extPerms      = "sftp-s3-perms"
-	extAllowedIPs = "sftp-s3-allowed-ips"
-	extKeyFP      = "pubkey-fp"
-	extMethod     = "sftp-s3-method" // set when the method is not password or publickey
+	extBucket = "sftp-s3-bucket"
+	extRoot   = "sftp-s3-root"
+	extPerms  = "sftp-s3-perms"
+	extKeyFP  = "pubkey-fp"
+	extMethod = "sftp-s3-method" // set when the method is not password or publickey
 )
 
 const methodKeyboardInteractive = "keyboard-interactive"
@@ -316,34 +315,38 @@ func (a authenticator) checkPassword(c ssh.ConnMetadata, pass []byte, ext map[st
 	return nil, fmt.Errorf("password rejected for %q: %w", loggedName(c.User()), reason)
 }
 
-// publicKey is not delayed on failure: clients offer every key they hold,
-// one after another, and keys cannot be guessed. AllowedIPs is recorded in
-// Permissions and checked only in verifiedPublicKey after signature verification
-// so unsigned key probes cannot reveal IP allowlists.
-func (a authenticator) publicKey(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-	if u, ok := a.users()[c.User()]; ok {
-		offered := key.Marshal()
-		for _, k := range u.Keys {
-			if bytes.Equal(k.Marshal(), offered) {
-				ext := map[string]string{extKeyFP: ssh.FingerprintSHA256(key)}
-				if len(u.AllowedIPs) > 0 {
-					ext[extAllowedIPs] = strings.Join(u.AllowedIPs, ",")
-				}
-				return a.grant(c.User(), u, ext), nil
-			}
+func keyMatches(keys []ssh.PublicKey, key ssh.PublicKey) bool {
+	offered := key.Marshal()
+	for _, k := range keys {
+		if bytes.Equal(k.Marshal(), offered) {
+			return true
 		}
+	}
+	return false
+}
+
+// publicKey is not delayed on failure: clients offer every key they hold,
+// one after another, and keys cannot be guessed. It only answers whether the
+// key could authenticate the user; verifiedPublicKey re-reads the current
+// user, key list, and AllowedIPs after signature verification so unsigned probes
+// cannot leak IP allowlists and SetUsers reloads take effect immediately.
+func (a authenticator) publicKey(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	if u, ok := a.users()[c.User()]; ok && keyMatches(u.Keys, key) {
+		return &ssh.Permissions{}, nil
 	}
 	return nil, fmt.Errorf("key rejected for %q", loggedName(c.User()))
 }
 
-// verifiedPublicKey enforces per-user IP allowlists after the client proves
-// possession of the private key, using the allowlist snapshot captured when
-// the key was matched.
-func (a authenticator) verifiedPublicKey(c ssh.ConnMetadata, _ ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
-	if perms != nil {
-		if raw := perms.Extensions[extAllowedIPs]; raw != "" && !ipAllowed(strings.Split(raw, ","), c.RemoteAddr()) {
-			return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
-		}
+// verifiedPublicKey re-checks the current user, key membership, and IP
+// allowlist after the client proves possession of the private key, then grants
+// the session Permissions from that user snapshot.
+func (a authenticator) verifiedPublicKey(c ssh.ConnMetadata, key ssh.PublicKey, _ *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+	u, ok := a.users()[c.User()]
+	if !ok || !keyMatches(u.Keys, key) {
+		return nil, fmt.Errorf("key rejected for %q", loggedName(c.User()))
 	}
-	return perms, nil
+	if !ipAllowed(u.AllowedIPs, c.RemoteAddr()) {
+		return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
+	}
+	return a.grant(c.User(), u, map[string]string{extKeyFP: ssh.FingerprintSHA256(key)}), nil
 }

@@ -315,22 +315,27 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		slotClaimed bool
 		slotUser    string
 	)
-	claimSlot := func(name string, perms *ssh.Permissions, err error) (*ssh.Permissions, error) {
+	claimSlot := func(name string, perms *ssh.Permissions, err error, delayOnLimit bool) (*ssh.Permissions, error) {
 		if err != nil {
 			return nil, err
 		}
 		slotMu.Lock()
-		defer slotMu.Unlock()
 		if slotClaimed {
+			slotMu.Unlock()
 			return perms, nil
 		}
 		// Acquire the per-user slot after credentials (and public-key signature)
 		// are verified, before SSH reports authentication success.
 		if !s.acquireUserConn(name) {
+			slotMu.Unlock()
+			if delayOnLimit && s.cfg.AuthFailDelay > 0 {
+				time.Sleep(s.cfg.AuthFailDelay)
+			}
 			return nil, fmt.Errorf("connection limit reached for %q: %w", loggedName(name), errConnLimit)
 		}
 		slotClaimed = true
 		slotUser = name
+		slotMu.Unlock()
 		return perms, nil
 	}
 	releaseSlot = func() {
@@ -368,7 +373,7 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 			return nil, errBanned
 		}
 		perms, err := password(m, pass)
-		return claimSlot(m.User(), perms, err)
+		return claimSlot(m.User(), perms, err, true)
 	}
 	if interactive != nil {
 		c.KeyboardInteractiveCallback = func(m ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
@@ -376,7 +381,7 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 				return nil, errBanned
 			}
 			perms, err := interactive(m, ask)
-			return claimSlot(m.User(), perms, err)
+			return claimSlot(m.User(), perms, err, true)
 		}
 	}
 	c.PublicKeyCallback = func(m ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -393,7 +398,7 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		if verifiedPublicKey != nil {
 			perms, err = verifiedPublicKey(m, key, perms, sigAlgo)
 		}
-		return claimSlot(m.User(), perms, err)
+		return claimSlot(m.User(), perms, err, false)
 	}
 	return &c, func(err error) {
 		if err == nil || len(methods) == 0 || logged > 0 {
