@@ -182,9 +182,10 @@ func New(cfg Config) (*Server, error) {
 				ssh.HMACSHA512,
 			},
 		},
-		PasswordCallback:  auth.password,
-		PublicKeyCallback: auth.publicKey,
-		MaxAuthTries:      cfg.MaxAuthTries,
+		PasswordCallback:          auth.password,
+		PublicKeyCallback:         auth.publicKey,
+		VerifiedPublicKeyCallback: auth.verifiedPublicKey,
+		MaxAuthTries:              cfg.MaxAuthTries,
 	}
 	if !cfg.NoKeyboardInteractive {
 		s.sshCfg.KeyboardInteractiveCallback = auth.keyboardInteractive

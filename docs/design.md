@@ -107,14 +107,17 @@ result of a real failure:
   at once; the warning is logged at most every 10 s.
 - Per-user concurrent sessions can be capped with
   `SFTP_MAX_CONNECTIONS_PER_USER`. The slot is acquired inside the
-  authentication callback after credential and allowlist checks pass
-  (before SSH reports authentication success), so concurrent logins on the
-  last slot cannot overshoot the cap, and `connection limit` rejections do
-  not increment `SFTP_BAN_THRESHOLD`.
+  authentication callback after credential and allowlist checks pass —
+  including in `VerifiedPublicKeyCallback` after public-key signature
+  verification, so unsigned key queries never reserve slots — before SSH
+  reports authentication success. Concurrent logins on the last slot cannot
+  overshoot the cap, and `connection limit` rejections do not increment
+  `SFTP_BAN_THRESHOLD`.
 - Per-user IP allowlists (`allowed_ips`) are checked against the effective
   client IP (carried by PROXY protocol when `SFTP_PROXY_PROTOCOL=on`) only
-  after the password or public key matches, so unauthenticated probes cannot
-  tell a bad credential apart from an IP denial.
+  after the password matches or the public-key signature is verified in
+  `VerifiedPublicKeyCallback`, so unauthenticated probes cannot tell a bad
+  credential or unknown key apart from an IP denial.
 - Connections that close before the handshake (load balancer health checks)
   are logged at debug level.
 - With `SFTP_PROXY_PROTOCOL=on`, the PROXY header is read within the same

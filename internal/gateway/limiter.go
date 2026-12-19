@@ -306,15 +306,14 @@ func later(a, b time.Time) time.Time {
 func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerConfig, done func(error), releaseSlot func()) {
 	c := *s.sshCfg // what ssh.NewServerConn does too
 	var (
-		methods        []string // tried, in order, without repeats
-		wrongPasswords int
-		banned         bool
-		ipDenied       bool
-		connLimited    bool
-		user           string // the last user name tried
+		methods []string // tried, in order, without repeats
+		logged  int
+		banned  bool
+		user    string // the last user name tried
 
-		slotMu   sync.Mutex
-		slotUser string
+		slotMu      sync.Mutex
+		slotClaimed bool
+		slotUser    string
 	)
 	claimSlot := func(name string, perms *ssh.Permissions, err error) (*ssh.Permissions, error) {
 		if err != nil {
@@ -322,23 +321,24 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		}
 		slotMu.Lock()
 		defer slotMu.Unlock()
-		if slotUser != "" {
+		if slotClaimed {
 			return perms, nil
 		}
-		// Acquire the per-user slot inside the auth callback before returning
-		// success so concurrent logins cannot all pass auth on the last slot.
+		// Acquire the per-user slot after credentials (and public-key signature)
+		// are verified, before SSH reports authentication success.
 		if !s.acquireUserConn(name) {
 			return nil, fmt.Errorf("connection limit reached for %q: %w", loggedName(name), errConnLimit)
 		}
+		slotClaimed = true
 		slotUser = name
 		return perms, nil
 	}
 	releaseSlot = func() {
 		slotMu.Lock()
-		u := slotUser
-		slotUser = ""
+		claimed, u := slotClaimed, slotUser
+		slotClaimed, slotUser = false, ""
 		slotMu.Unlock()
-		if u != "" {
+		if claimed {
 			s.releaseUserConn(u)
 		}
 	}
@@ -352,18 +352,17 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 			methods = append(methods, method)
 		}
 		banned = banned || errors.Is(err, errBanned)
-		ipDenied = ipDenied || errors.Is(err, errIPNotAllowed)
-		connLimited = connLimited || errors.Is(err, errConnLimit)
 		asksPassword := method == "password" || (method == methodKeyboardInteractive && c.KeyboardInteractiveCallback != nil)
-		if asksPassword && err != nil {
-			wrongPasswords++
+		pubkeyPolicyDenied := method == "publickey" && (errors.Is(err, errIPNotAllowed) || errors.Is(err, errConnLimit))
+		if err != nil && (asksPassword || pubkeyPolicyDenied) {
+			logged++
 			if !errors.Is(err, errConnLimit) {
 				s.bans.fail(remote)
 			}
 			audit(&s.metrics, log, evLoginFailed, "user", user, "method", method, "reason", failReason(err))
 		}
 	}
-	password, publicKey, interactive := c.PasswordCallback, c.PublicKeyCallback, c.KeyboardInteractiveCallback
+	password, publicKey, verifiedPublicKey, interactive := c.PasswordCallback, c.PublicKeyCallback, c.VerifiedPublicKeyCallback, c.KeyboardInteractiveCallback
 	c.PasswordCallback = func(m ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 		if s.bans.banned(remote) {
 			return nil, errBanned
@@ -384,24 +383,27 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		if s.bans.banned(remote) {
 			return nil, errBanned
 		}
-		perms, err := publicKey(m, key)
+		return publicKey(m, key)
+	}
+	c.VerifiedPublicKeyCallback = func(m ssh.ConnMetadata, key ssh.PublicKey, perms *ssh.Permissions, sigAlgo string) (*ssh.Permissions, error) {
+		if s.bans.banned(remote) {
+			return nil, errBanned
+		}
+		var err error
+		if verifiedPublicKey != nil {
+			perms, err = verifiedPublicKey(m, key, perms, sigAlgo)
+		}
 		return claimSlot(m.User(), perms, err)
 	}
 	return &c, func(err error) {
-		if err == nil || len(methods) == 0 || wrongPasswords > 0 {
+		if err == nil || len(methods) == 0 || logged > 0 {
 			return
 		}
-		if !connLimited {
-			s.bans.fail(remote)
-		}
+		s.bans.fail(remote)
 		reason := "no accepted method"
 		switch {
 		case banned:
 			reason = "banned"
-		case ipDenied:
-			reason = "ip not allowed"
-		case connLimited:
-			reason = "connection limit"
 		case slices.Contains(methods, "publickey"):
 			reason = "no accepted key"
 		}

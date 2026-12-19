@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync"
@@ -71,6 +73,11 @@ func TestValidateAllowedIPs(t *testing.T) {
 
 func dialProxyAuth(t *testing.T, addr string, hostPK ssh.PublicKey, user string, auth ssh.AuthMethod, header []byte) (*ssh.Client, error) {
 	t.Helper()
+	return dialProxyAuths(t, addr, hostPK, user, header, auth)
+}
+
+func dialProxyAuths(t *testing.T, addr string, hostPK ssh.PublicKey, user string, header []byte, auths ...ssh.AuthMethod) (*ssh.Client, error) {
+	t.Helper()
 	raw, err := net.Dial("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -83,7 +90,7 @@ func dialProxyAuth(t *testing.T, addr string, hostPK ssh.PublicKey, user string,
 	}
 	c, chans, reqs, err := ssh.NewClientConn(raw, addr, &ssh.ClientConfig{
 		User:            user,
-		Auth:            []ssh.AuthMethod{auth},
+		Auth:            auths,
 		HostKeyCallback: ssh.FixedHostKey(hostPK),
 		Timeout:         5 * time.Second,
 	})
@@ -298,8 +305,8 @@ func TestMaxConnsPerUser(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if okCount > 1 {
-		t.Fatalf("burst allowed %d concurrent connections beyond MaxConnsPerUser=2", okCount)
+	if okCount != 1 {
+		t.Fatalf("burst accepted %d connections with 1 slot free, want 1", okCount)
 	}
 	for _, c := range extra {
 		c.Close()
@@ -366,4 +373,227 @@ func waitForCondition(t *testing.T, timeout time.Duration, cond func() bool) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+type probeSigner struct {
+	pub    ssh.PublicKey
+	onSign func()
+}
+
+func (p *probeSigner) PublicKey() ssh.PublicKey { return p.pub }
+
+func (p *probeSigner) Sign(_ io.Reader, _ []byte) (*ssh.Signature, error) {
+	if p.onSign != nil {
+		p.onSign()
+	}
+	return nil, errors.New("probe refused to sign")
+}
+
+func TestPublicKeyUnsignedProbeAndAllowlist(t *testing.T) {
+	aliceKey := newKey(t)
+	e := newEnv(t, func(c *Config) {
+		c.drainGrace = 20 * time.Millisecond
+		c.ProxyProtocol = true
+		c.MaxConnsPerUser = 1
+		c.Users = map[string]User{
+			"alice": {
+				Keys:       []ssh.PublicKey{aliceKey.PublicKey()},
+				AllowedIPs: []string{"203.0.113.0/24"},
+			},
+		}
+	})
+
+	// 1. An unsigned key query from a disallowed IP still gets PK_OK (Sign is invoked),
+	// so the allowlist is never leaked without proving private-key possession.
+	var disallowedProbed bool
+	disallowedSigner := &probeSigner{
+		pub:    aliceKey.PublicKey(),
+		onSign: func() { disallowedProbed = true },
+	}
+	if c, err := dialProxyAuths(t, e.addr, e.hostPK, "alice", proxyHeader(t, 1, "198.51.100.10:1234"), ssh.PublicKeys(disallowedSigner)); err == nil {
+		c.Close()
+		t.Fatal("probeSigner unexpectedly authenticated")
+	}
+	if !disallowedProbed {
+		t.Fatal("disallowed IP failed before signature step (PK_OK was withheld, leaking allowlist)")
+	}
+
+	// 2. Holding an unsigned PK_OK probe open from an allowed IP does not claim alice's slot.
+	signStarted := make(chan struct{})
+	releaseSign := make(chan struct{})
+	var releaseOnce sync.Once
+	closeProbe := func() { releaseOnce.Do(func() { close(releaseSign) }) }
+	defer closeProbe()
+	holdSigner := &probeSigner{
+		pub: aliceKey.PublicKey(),
+		onSign: func() {
+			close(signStarted)
+			<-releaseSign
+		},
+	}
+	probeDone := make(chan error, 1)
+	go func() {
+		c, err := dialProxyAuths(t, e.addr, e.hostPK, "alice", proxyHeader(t, 1, "203.0.113.5:2222"), ssh.PublicKeys(holdSigner))
+		if c != nil {
+			c.Close()
+		}
+		probeDone <- err
+	}()
+	select {
+	case <-signStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("probe did not receive PK_OK before timeout")
+	}
+
+	e.srv.mu.Lock()
+	held := e.srv.userConns["alice"]
+	e.srv.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("unsigned key offer reserved %d slot(s) before signature verification, want 0", held)
+	}
+
+	// A real alice login must still obtain the single slot while the unsigned probe is open.
+	realConn, err := dialProxyAuth(t, e.addr, e.hostPK, "alice", ssh.PublicKeys(aliceKey), proxyHeader(t, 1, "203.0.113.6:3333"))
+	if err != nil {
+		t.Fatalf("real alice login blocked by unsigned probe: %v", err)
+	}
+	realConn.Close()
+	closeProbe()
+	<-probeDone
+}
+
+func TestEmptyUsernameSlotRelease(t *testing.T) {
+	e := newEnv(t, func(c *Config) {
+		c.drainGrace = 20 * time.Millisecond
+		c.MaxConnsPerUser = 1
+		c.Users = map[string]User{
+			"": {Password: "empty-pw"},
+		}
+	})
+
+	c1, err := e.sshDial("", "empty-pw")
+	if err != nil {
+		t.Fatalf("first login with empty username failed: %v", err)
+	}
+	if c2, err := e.sshDial("", "empty-pw"); err == nil {
+		c2.Close()
+		c1.Close()
+		t.Fatal("second concurrent login for empty username exceeded MaxConnsPerUser=1")
+	}
+	c1.Close()
+	waitForCondition(t, 2*time.Second, func() bool {
+		e.srv.mu.Lock()
+		n := len(e.srv.userConns)
+		e.srv.mu.Unlock()
+		return n == 0
+	})
+	c3, err := e.sshDial("", "empty-pw")
+	if err != nil {
+		t.Fatalf("reconnect after empty username slot release failed: %v", err)
+	}
+	c3.Close()
+}
+
+func TestWrongPasswordThenPublicKeyPolicyDenial(t *testing.T) {
+	aliceKey := newKey(t)
+
+	t.Run("ip_not_allowed", func(t *testing.T) {
+		logs := captureJSON(t)
+		e := newEnv(t, func(c *Config) {
+			c.drainGrace = 20 * time.Millisecond
+			c.ProxyProtocol = true
+			c.Users = map[string]User{
+				"alice": {
+					Password:   "alice-pw",
+					Keys:       []ssh.PublicKey{aliceKey.PublicKey()},
+					AllowedIPs: []string{"203.0.113.0/24"},
+				},
+			}
+		})
+		if c, err := dialProxyAuths(t, e.addr, e.hostPK, "alice", proxyHeader(t, 1, "198.51.100.10:1111"),
+			ssh.Password("wrong"), ssh.PublicKeys(aliceKey)); err == nil {
+			c.Close()
+			t.Fatal("login from disallowed IP succeeded")
+		}
+		evs := stopAndCollect(t, e, logs)
+		var wrongPW, ipDenied bool
+		for _, ev := range evs {
+			if ev["audit"] != evLoginFailed {
+				continue
+			}
+			if ev["method"] == "password" && ev["reason"] == "wrong password" {
+				wrongPW = true
+			}
+			if ev["method"] == "publickey" && ev["reason"] == "ip not allowed" {
+				ipDenied = true
+			}
+		}
+		if !wrongPW || !ipDenied {
+			t.Fatalf("want both wrong password and publickey ip not allowed events, got %v", evs)
+		}
+		m := scrape(t, e.srv)
+		if m[series("sftp_s3_login_failures_total", "reason", "wrong password")] != 1 ||
+			m[series("sftp_s3_login_failures_total", "reason", "ip not allowed")] != 1 {
+			t.Fatalf("unexpected failure metrics: %v", m)
+		}
+	})
+
+	t.Run("connection_limit", func(t *testing.T) {
+		logs := captureJSON(t)
+		e := newEnv(t, func(c *Config) {
+			c.drainGrace = 20 * time.Millisecond
+			c.MaxConnsPerUser = 1
+			c.BanThreshold = 2 // wrongPW (1) + connLimit (must not add fail) stays below threshold
+			c.Users = map[string]User{
+				"alice": {
+					Password: "alice-pw",
+					Keys:     []ssh.PublicKey{aliceKey.PublicKey()},
+				},
+			}
+		})
+		held, err := e.sshDial("alice", "alice-pw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
+			User:            "alice",
+			Auth:            []ssh.AuthMethod{ssh.Password("wrong"), ssh.PublicKeys(aliceKey)},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPK),
+			Timeout:         5 * time.Second,
+		}); err == nil {
+			c.Close()
+			held.Close()
+			t.Fatal("login over MaxConnsPerUser=1 succeeded")
+		}
+		held.Close()
+		waitForCondition(t, 2*time.Second, func() bool {
+			e.srv.mu.Lock()
+			n := len(e.srv.userConns)
+			e.srv.mu.Unlock()
+			return n == 0
+		})
+		// Client must NOT be banned despite wrong password + conn-limit publickey attempt.
+		if c, err := e.sshDial("alice", "alice-pw"); err != nil {
+			t.Fatalf("client banned after wrong password + connection limit: %v", err)
+		} else {
+			c.Close()
+		}
+
+		evs := stopAndCollect(t, e, logs)
+		var wrongPW, connLimit int
+		for _, ev := range evs {
+			if ev["audit"] != evLoginFailed {
+				continue
+			}
+			if ev["method"] == "password" && ev["reason"] == "wrong password" {
+				wrongPW++
+			}
+			if ev["method"] == "publickey" && ev["reason"] == "connection limit" {
+				connLimit++
+			}
+		}
+		if wrongPW != 1 || connLimit != 1 {
+			t.Fatalf("wrongPW=%d connLimit=%d, events=%v", wrongPW, connLimit, evs)
+		}
+	})
 }
