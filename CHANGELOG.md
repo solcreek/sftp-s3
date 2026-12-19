@@ -6,6 +6,13 @@ break configuration.
 
 ## Unreleased
 
+- Added `SFTP_MAX_CONNECTIONS_PER_USER` (`0` to `10000`, default unlimited)
+  to cap concurrent logged-in sessions per user without counting
+  `connection limit` failures toward failed-login bans, and added per-user
+  `allowed_ips` IP/CIDR allowlists in JSON users files (checked against
+  PROXY protocol client addresses when enabled and carried over from
+  SFTPGo `filters.allowed_ip` by `sftp-s3 import-sftpgo`), along with
+  `ip not allowed` and `connection limit` audit reasons and metrics.
 - JSON users files now accept an optional `permissions` list (`read`,
   `write`, `delete`) per user (defaulting to full access when omitted).
   Denied SFTP operations return permission denied and emit failed audit
