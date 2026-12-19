@@ -51,6 +51,7 @@ sftp -P 2222 alice@localhost                # put / get / ls / mkdir / rm / rena
 | `S3_PREFIX` | `""` | key prefix in front of every user's directory, e.g. `sftp/` |
 | `S3_PART_SIZE_MB` | `8` | multipart part size, 5–5120. S3 allows 10,000 parts, so 8 MiB caps a file at about 80 GB |
 | `SFTP_MAX_CONNECTIONS` | `32` | concurrent connections; budget about 120 MiB of memory per concurrent large upload |
+| `SFTP_MAX_CONNECTIONS_PER_USER` | `0` | maximum concurrent logged-in sessions per user, `0` (no limit) to `10000`; excess logins fail without counting toward [failed-login bans](#failed-login-bans) |
 | `SFTP_IDLE_TIMEOUT` | `15m` | close logged-in sessions after inactivity (Go duration `1s`–`720h`; `0` turns it off); refreshed by SFTP operations and SSH `keepalive@openssh.com` |
 | `SFTP_PROXY_PROTOCOL` | `off` | `on`: every connection must start with a PROXY protocol header (v1 or v2) from a load balancer, and logs show the client address it carries. Make the port reachable only through that load balancer |
 | `SFTP_BAN_THRESHOLD` | `10` | failed logins from one client IP within `SFTP_BAN_WINDOW` that get it banned; `0` turns bans off. See [Failed-login bans](#failed-login-bans) |
@@ -107,7 +108,7 @@ a JSON file that can place each user anywhere:
 {"users": [
   {"username": "alice", "password_hash": "$2a$10$...", "bucket": "alice-uploads", "prefix": ""},
   {"username": "bob", "public_keys": ["ssh-ed25519 AAAA... bob@laptop"], "prefix": "partners/bob/", "permissions": ["read"]},
-  {"username": "carol", "password_hash": "$2a$10$..."}
+  {"username": "carol", "password_hash": "$2a$10$...", "allowed_ips": ["203.0.113.0/24"]}
 ]}
 ```
 
@@ -121,6 +122,9 @@ a JSON file that can place each user anywhere:
     `setstat` attributes.
   - `delete`: remove files (`rm`) and empty directories (`rmdir`); together
     with `write`, allows overwriting existing files and renaming.
+- `allowed_ips` lists client IP addresses or CIDR ranges allowed to log in
+  as this user (the PROXY protocol address when `SFTP_PROXY_PROTOCOL=on`);
+  omitted means any IP, and an empty list `[]` or `null` is rejected.
 - `public_keys` lists authorized_keys lines; `password_hash` is a bcrypt
   hash. Plaintext passwords are not accepted in this format.
 - Unknown fields are errors, so a typo cannot silently change where a user
@@ -255,7 +259,7 @@ operation logs exactly one event. Every event also has:
 | `audit` | when | other attributes |
 |---|---|---|
 | `login` | a client logged in | `method` (`password`, `keyboard-interactive` or `publickey`), `fingerprint` (SHA256 of the key, for `publickey`), `bucket`, `root` (key prefix of the user's files) |
-| `login_failed` | a wrong password (over either method); a connection that tried to log in and closed without succeeding or sending a wrong password; a login refused because the client was banned meanwhile | `method` (`password`, `keyboard-interactive`, `publickey`, or the methods tried, comma-separated), `reason` (`wrong password`, `unknown user`, `no accepted key`, `no accepted method`, `banned`) |
+| `login_failed` | a wrong password (over either method); a login rejected because the client IP is not in `allowed_ips` or the user hit `SFTP_MAX_CONNECTIONS_PER_USER`; a connection that tried to log in and closed without succeeding or sending a wrong password; a login refused because the client was banned meanwhile | `method` (`password`, `keyboard-interactive`, `publickey`, or the methods tried, comma-separated), `reason` (`wrong password`, `unknown user`, `no accepted key`, `no accepted method`, `ip not allowed`, `connection limit`, `banned`) |
 | `upload` | the S3 upload completed or was aborted: on close, or when the client went away | `bucket`, `key`, `bytes`, `duration_ms`, `result`, `error` |
 | `download` | the file was closed, or the client went away | `bucket`, `key`, `bytes` (sent to the client; ranges read again count again, so it can exceed the object size), `duration_ms`, `result`, `error` |
 | `mkdir`, `rmdir` | | `bucket`, `key` (the `dir/` marker), `result`, `error` |
@@ -322,7 +326,7 @@ port, or if the address is not `host:port` with a numeric port.
 | `sftp_s3_connections_max` | gauge | | `SFTP_MAX_CONNECTIONS` |
 | `sftp_s3_sessions_active` | gauge | | logged-in connections now (`login` events minus `session_end` events) |
 | `sftp_s3_logins_total` | counter | `method`: `password`, `publickey`, `keyboard-interactive`, `other` | `login` events |
-| `sftp_s3_login_failures_total` | counter | `reason`: `unknown user`, `wrong password`, `banned`, `no accepted method`, `no accepted key`, `other` | `login_failed` events |
+| `sftp_s3_login_failures_total` | counter | `reason`: `unknown user`, `wrong password`, `ip not allowed`, `connection limit`, `banned`, `no accepted method`, `no accepted key`, `other` | `login_failed` events |
 | `sftp_s3_operations_total` | counter | `op`: `upload`, `download`, `mkdir`, `remove`, `rmdir`, `rename`, `setstat`, `list`, `stat`; `result`: `ok`, `failed` | file operation events (`list` and `stat` count permission-denied attempts) |
 | `sftp_s3_bytes_received_total` | counter | | upload payload bytes (the `bytes` of `upload` events), counted when each upload ends, failed uploads included |
 | `sftp_s3_bytes_sent_total` | counter | | download payload bytes (the `bytes` of `download` events), counted when each download ends |
@@ -420,8 +424,11 @@ SFTP_USERS_FILE=users.json S3_REGION=... sftp-s3 -check
   (with a warning when approximated, such as `download` without `list`, or
   `upload` without `overwrite`/`delete`). Users with no usable root permissions
   are skipped, and per-path permission overrides are dropped with a warning.
-- Imported, with a warning, but without: virtual folders, quotas, IP
-  filters, group settings, and expiration dates still in the future.
+- IP allowlists (`filters.allowed_ip`) are carried over as `allowed_ips`
+  (and validated; users with invalid entries are skipped).
+- Imported, with a warning, but without: virtual folders, quotas, denied IP
+  filters (`denied_ip`), group settings, and expiration dates still in the
+  future.
 - Dropped without a warning: SFTPGo settings that do not affect who can
   log in, such as file patterns, upload size limits, bandwidth limits,
   `max_sessions`, hooks and the description. Settings inherited from a

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"os"
@@ -95,16 +96,17 @@ func TestImportSFTPGoFixture(t *testing.T) {
 		bucket, root string
 		keys         int
 		perms        []string
+		allowedIPs   []string
 	}{
-		"alice": {"cust-alpha", "", 0, nil},
-		"bob":   {"cust-beta", "incoming/", 1, nil},
-		"erin":  {"cust-delta", "erin/", 0, []string{"read", "write"}},
+		"alice": {"cust-alpha", "", 0, nil, nil},
+		"bob":   {"cust-beta", "incoming/", 1, nil, nil},
+		"erin":  {"cust-delta", "erin/", 0, []string{"read", "write"}, []string{"203.0.113.0/24"}},
 	} {
 		u := users[name]
 		if u.Bucket != want.bucket || u.Root != want.root || len(u.Keys) != want.keys ||
-			!isBcrypt(u.PasswordHash) || !slices.Equal(u.Permissions, want.perms) {
-			t.Errorf("%s = bucket %q root %q, %d keys, hash %v, perms %v; want %+v",
-				name, u.Bucket, u.Root, len(u.Keys), isBcrypt(u.PasswordHash), u.Permissions, want)
+			!isBcrypt(u.PasswordHash) || !slices.Equal(u.Permissions, want.perms) || !slices.Equal(u.AllowedIPs, want.allowedIPs) {
+			t.Errorf("%s = bucket %q root %q, %d keys, hash %v, perms %v, allowedIPs %v; want %+v",
+				name, u.Bucket, u.Root, len(u.Keys), isBcrypt(u.PasswordHash), u.Permissions, u.AllowedIPs, want)
 		}
 	}
 	// The bucket root must be explicit: without "prefix" it would become
@@ -126,12 +128,14 @@ func TestImportSFTPGoFixture(t *testing.T) {
 		`skipped user "carol": disabled`,
 		`skipped user "dave": storage provider 0 is not S3`,
 		`user "erin": quotas not carried over`,
-		`user "erin": IP filters not carried over`,
 		`user "erin": permissions on "/" (list, download, upload) mapped to read, write`,
 	} {
 		if !strings.Contains(errOut, want) {
 			t.Errorf("stderr lacks %q:\n%s", want, errOut)
 		}
+	}
+	if strings.Contains(errOut, "IP filters not carried over") {
+		t.Errorf("stderr unexpectedly warned about carried-over allowed_ip:\n%s", errOut)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(errOut), "\n") {
 		if strings.Contains(line, "alice") || strings.Contains(line, "bob") {
@@ -189,13 +193,62 @@ func TestImportedUsersLogIn(t *testing.T) {
 			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		})
 	}
-	for _, tc := range []struct{ user, pass, bucket, key string }{
-		{"alice", "alice-pass", "cust-alpha", "hello.txt"},
-		{"bob", "bob-pass", "cust-beta", "incoming/hello.txt"},
-		{"erin", "erin-pass", "cust-delta", "erin/hello.txt"},
+	// A direct login from 127.0.0.1 for erin is rejected by erin's imported allowed_ips.
+	if c, err := dial("erin", "erin-pass"); err == nil {
+		c.Close()
+		t.Fatal("erin logged in from 127.0.0.1 despite allowed_ips [203.0.113.0/24]")
+	}
+
+	proxyCfg := cfg
+	proxyCfg.ProxyProtocol = true
+	proxySrv, err := gateway.New(proxyCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyServed := make(chan error, 1)
+	go func() { proxyServed <- proxySrv.Serve(proxyLn) }()
+	t.Cleanup(func() { proxyLn.Close(); <-proxyServed })
+
+	dialProxy := func(srcIP, user, pass string) (*ssh.Client, error) {
+		raw, err := net.Dial("tcp", proxyLn.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		if _, err := fmt.Fprintf(raw, "PROXY TCP4 %s 198.51.100.1 54321 2222\r\n", srcIP); err != nil {
+			raw.Close()
+			return nil, err
+		}
+		sc, chans, reqs, err := ssh.NewClientConn(raw, proxyLn.Addr().String(), &ssh.ClientConfig{
+			User:            user,
+			Auth:            []ssh.AuthMethod{ssh.Password(pass)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			raw.Close()
+			return nil, err
+		}
+		return ssh.NewClient(sc, chans, reqs), nil
+	}
+
+	for _, tc := range []struct{ user, pass, bucket, key, proxyIP string }{
+		{"alice", "alice-pass", "cust-alpha", "hello.txt", ""},
+		{"bob", "bob-pass", "cust-beta", "incoming/hello.txt", ""},
+		{"erin", "erin-pass", "cust-delta", "erin/hello.txt", "203.0.113.42"},
 	} {
 		t.Run(tc.user, func(t *testing.T) {
-			conn, err := dial(tc.user, tc.pass)
+			var (
+				conn *ssh.Client
+				err  error
+			)
+			if tc.proxyIP != "" {
+				conn, err = dialProxy(tc.proxyIP, tc.user, tc.pass)
+			} else {
+				conn, err = dial(tc.user, tc.pass)
+			}
 			if err != nil {
 				t.Fatalf("login with the SFTPGo password: %v", err)
 			}
@@ -465,10 +518,23 @@ func TestConvertSFTPGo(t *testing.T) {
 			warn: []string{
 				`user "a": virtual folders not carried over: /shared, /x`,
 				`user "a": quotas not carried over`,
-				`user "a": IP filters not carried over`,
+				`user "a": denied IP filters not carried over`,
 				`user "a": per-path permissions not carried over (/ro); only "/" permissions apply`,
 				`user "a": member of groups staff, ops`,
 				`user "a": expiration date not carried over`,
+			},
+		},
+		{
+			name: "allowed_ip carried over and validated",
+			users: []string{
+				s3User("ipok", `"filters": {"allowed_ip": ["203.0.113.0/24", "198.51.100.7"]}`),
+				s3User("ipbad", `"filters": {"allowed_ip": ["not-an-ip"]}`),
+			},
+			want: map[string]string{
+				"ipok": `"allowed_ips": [`,
+			},
+			warn: []string{
+				`skipped user "ipbad": invalid allowed IP`,
 			},
 		},
 		{

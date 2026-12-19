@@ -19,7 +19,7 @@ import (
 // value no entry names, so the set of series stays fixed whatever is passed.
 var (
 	loginMethods  = [...]string{"password", "publickey", "keyboard-interactive", "other"}
-	failReasons   = [...]string{"unknown user", "wrong password", "banned", "no accepted method", "no accepted key", "other"}
+	failReasons   = [...]string{"unknown user", "wrong password", "banned", "ip not allowed", "connection limit", "no accepted method", "no accepted key", "other"}
 	opEvents      = [...]string{evUpload, evDownload, evMkdir, evRemove, evRmdir, evRename, evSetstat, evList, evStat}
 	opResults     = [...]string{"ok", "failed"}
 	rejectReasons = [...]string{"limit", "banned"}

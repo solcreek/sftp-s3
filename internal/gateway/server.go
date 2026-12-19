@@ -52,6 +52,10 @@ type Config struct {
 	// upload holds roughly 120 MiB (parts in flight plus the reorder buffer).
 	MaxConns int
 
+	// MaxConnsPerUser caps concurrent logged-in connections for any single
+	// user; 0 means no per-user limit.
+	MaxConnsPerUser int
+
 	// ProxyProtocol requires every connection to start with a PROXY
 	// protocol header (v1 or v2), as sent by load balancers configured for
 	// it, and logs the client address it carries. Connections without one
@@ -102,9 +106,10 @@ type Server struct {
 	metrics metrics
 	serving atomic.Bool // Serve is accepting connections
 
-	mu       sync.Mutex
-	draining atomic.Bool
-	conns    map[*connGuard]struct{}
+	mu        sync.Mutex
+	draining  atomic.Bool
+	conns     map[*connGuard]struct{}
+	userConns map[string]int
 }
 
 // New validates cfg and builds a Server. It needs at least one host key and
@@ -131,6 +136,9 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxConns < 0 {
 		return nil, errors.New("gateway: MaxConns must not be negative")
 	}
+	if cfg.MaxConnsPerUser < 0 {
+		return nil, errors.New("gateway: MaxConnsPerUser must not be negative")
+	}
 	if cfg.LoginTimeout == 0 {
 		cfg.LoginTimeout = 30 * time.Second
 	}
@@ -148,10 +156,11 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:   cfg,
-		slots: make(chan struct{}, cfg.MaxConns),
-		bans:  bans,
-		conns: map[*connGuard]struct{}{},
+		cfg:       cfg,
+		slots:     make(chan struct{}, cfg.MaxConns),
+		bans:      bans,
+		conns:     map[*connGuard]struct{}{},
+		userConns: map[string]int{},
 	}
 	if err := s.SetUsers(cfg.Users); err != nil {
 		return nil, err
@@ -173,9 +182,10 @@ func New(cfg Config) (*Server, error) {
 				ssh.HMACSHA512,
 			},
 		},
-		PasswordCallback:  auth.password,
-		PublicKeyCallback: auth.publicKey,
-		MaxAuthTries:      cfg.MaxAuthTries,
+		PasswordCallback:          auth.password,
+		PublicKeyCallback:         auth.publicKey,
+		VerifiedPublicKeyCallback: auth.verifiedPublicKey,
+		MaxAuthTries:              cfg.MaxAuthTries,
 	}
 	if !cfg.NoKeyboardInteractive {
 		s.sshCfg.KeyboardInteractiveCallback = auth.keyboardInteractive
@@ -204,6 +214,7 @@ func (s *Server) SetUsers(users map[string]User) error {
 		}
 		u.Keys = slices.Clone(u.Keys)
 		u.Permissions = slices.Clone(u.Permissions)
+		u.AllowedIPs = slices.Clone(u.AllowedIPs)
 		m[name] = u
 	}
 	s.users.Store(&m)
@@ -277,6 +288,32 @@ func (s *Server) unregister(g *connGuard) {
 	s.mu.Unlock()
 }
 
+func (s *Server) acquireUserConn(user string) bool {
+	if s.cfg.MaxConnsPerUser <= 0 {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.userConns[user] >= s.cfg.MaxConnsPerUser {
+		return false
+	}
+	s.userConns[user]++
+	return true
+}
+
+func (s *Server) releaseUserConn(user string) {
+	if s.cfg.MaxConnsPerUser <= 0 {
+		return
+	}
+	s.mu.Lock()
+	if s.userConns[user] <= 1 {
+		delete(s.userConns, user)
+	} else {
+		s.userConns[user]--
+	}
+	s.mu.Unlock()
+}
+
 func (s *Server) beginDrain() {
 	s.mu.Lock()
 	s.draining.Store(true)
@@ -317,7 +354,8 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	log := slog.With("session", newSessionID(), "remote", remote)
-	sshCfg, authDone := s.watchAuth(nc.RemoteAddr(), log)
+	sshCfg, authDone, releaseSlot := s.watchAuth(nc.RemoteAddr(), log)
+	defer releaseSlot()
 	sc, chans, reqs, err := ssh.NewServerConn(activityConn{Conn: nc, guard: g}, sshCfg)
 	authDone(err)
 	if err != nil {

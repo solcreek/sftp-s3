@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"path"
 	"strings"
 	"time"
@@ -22,6 +24,9 @@ import (
 //
 // Permissions restricts what operations the user may perform ("read", "write",
 // "delete"). A nil slice grants full access; a non-nil empty slice is invalid.
+//
+// AllowedIPs restricts logins to matching client IP addresses or CIDR ranges.
+// A nil slice allows any IP; a non-nil empty slice is invalid.
 type User struct {
 	Password     string // plaintext; meant for quick starts
 	PasswordHash string // bcrypt ($2a$, $2b$ or $2y$)
@@ -29,6 +34,7 @@ type User struct {
 	Bucket       string
 	Root         string
 	Permissions  []string
+	AllowedIPs   []string
 }
 
 type perms uint8
@@ -109,6 +115,66 @@ func decodePerms(s string) perms {
 	return p
 }
 
+// ValidateAllowedIPs checks a list of allowed IP addresses or CIDR prefixes.
+// A nil slice allows any IP; an empty non-nil slice or invalid entry is rejected.
+func ValidateAllowedIPs(list []string) error {
+	_, err := parseAllowedIPs(list)
+	return err
+}
+
+func parseAllowedIPs(list []string) ([]netip.Prefix, error) {
+	if list == nil {
+		return nil, nil
+	}
+	if len(list) == 0 {
+		return nil, errors.New("allowed_ips must not be empty (omit to allow any IP)")
+	}
+	out := make([]netip.Prefix, 0, len(list))
+	for _, s := range list {
+		if strings.Contains(s, "/") {
+			p, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid allowed CIDR %q: %w", s, err)
+			}
+			if p.Addr().Is4In6() {
+				if p.Bits() < 96 {
+					return nil, fmt.Errorf("invalid allowed CIDR %q: IPv4-mapped IPv6 prefix shorter than /96", s)
+				}
+				p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+			}
+			out = append(out, p.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(s)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("invalid allowed IP %q", s)
+		}
+		addr = addr.Unmap()
+		out = append(out, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return out, nil
+}
+
+func ipAllowed(allowed []string, remote net.Addr) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	ip, ok := remoteAddrIP(remote)
+	if !ok {
+		return false
+	}
+	prefixes, err := parseAllowedIPs(allowed)
+	if err != nil {
+		return false
+	}
+	for _, p := range prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // Validate reports whether u can be served by a gateway.
 func (u User) Validate() error {
 	switch {
@@ -131,7 +197,10 @@ func (u User) Validate() error {
 	if err := validRoot(u.Root); err != nil {
 		return err
 	}
-	return ValidatePermissions(u.Permissions)
+	if err := ValidatePermissions(u.Permissions); err != nil {
+		return err
+	}
+	return ValidateAllowedIPs(u.AllowedIPs)
 }
 
 // validRoot accepts "" (the bucket root) or a clean key prefix ending in
@@ -232,6 +301,10 @@ func (a authenticator) checkPassword(c ssh.ConnMetadata, pass []byte, ext map[st
 		bcrypt.CompareHashAndPassword(dummyHash, pass)
 	}
 	if good {
+		if !ipAllowed(u.AllowedIPs, c.RemoteAddr()) {
+			a.pause()
+			return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
+		}
 		return a.grant(c.User(), u, ext), nil
 	}
 	a.pause()
@@ -242,16 +315,38 @@ func (a authenticator) checkPassword(c ssh.ConnMetadata, pass []byte, ext map[st
 	return nil, fmt.Errorf("password rejected for %q: %w", loggedName(c.User()), reason)
 }
 
-// publicKey is not delayed on failure: clients offer every key they hold,
-// one after another, and keys cannot be guessed.
-func (a authenticator) publicKey(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-	if u, ok := a.users()[c.User()]; ok {
-		offered := key.Marshal()
-		for _, k := range u.Keys {
-			if bytes.Equal(k.Marshal(), offered) {
-				return a.grant(c.User(), u, map[string]string{extKeyFP: ssh.FingerprintSHA256(key)}), nil
-			}
+func keyMatches(keys []ssh.PublicKey, key ssh.PublicKey) bool {
+	offered := key.Marshal()
+	for _, k := range keys {
+		if bytes.Equal(k.Marshal(), offered) {
+			return true
 		}
 	}
+	return false
+}
+
+// publicKey is not delayed on failure: clients offer every key they hold,
+// one after another, and keys cannot be guessed. It only answers whether the
+// key could authenticate the user; verifiedPublicKey re-reads the current
+// user, key list, and AllowedIPs after signature verification so unsigned probes
+// cannot leak IP allowlists and SetUsers reloads take effect immediately.
+func (a authenticator) publicKey(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	if u, ok := a.users()[c.User()]; ok && keyMatches(u.Keys, key) {
+		return &ssh.Permissions{}, nil
+	}
 	return nil, fmt.Errorf("key rejected for %q", loggedName(c.User()))
+}
+
+// verifiedPublicKey re-checks the current user, key membership, and IP
+// allowlist after the client proves possession of the private key, then grants
+// the session Permissions from that user snapshot.
+func (a authenticator) verifiedPublicKey(c ssh.ConnMetadata, key ssh.PublicKey, _ *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+	u, ok := a.users()[c.User()]
+	if !ok || !keyMatches(u.Keys, key) {
+		return nil, fmt.Errorf("key rejected for %q", loggedName(c.User()))
+	}
+	if !ipAllowed(u.AllowedIPs, c.RemoteAddr()) {
+		return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
+	}
+	return a.grant(c.User(), u, map[string]string{extKeyFP: ssh.FingerprintSHA256(key)}), nil
 }

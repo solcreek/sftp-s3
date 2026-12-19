@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -89,9 +90,12 @@ func newLimiter(threshold int, window, ban, maxBan time.Duration, maxHosts int, 
 	}
 }
 
-// clientKey returns the prefix a remote address is tracked by, or false for
-// an address that is not IP (it is then never banned).
-func clientKey(a net.Addr) (netip.Prefix, bool) {
+// remoteAddrIP extracts and normalizes the client IP from a (unmapping
+// IPv4-in-IPv6 and stripping any zone), or returns false for nil or non-IP addrs.
+func remoteAddrIP(a net.Addr) (netip.Addr, bool) {
+	if a == nil {
+		return netip.Addr{}, false
+	}
 	var ip netip.Addr
 	if t, ok := a.(*net.TCPAddr); ok {
 		ip, _ = netip.AddrFromSlice(t.IP)
@@ -99,7 +103,14 @@ func clientKey(a net.Addr) (netip.Prefix, bool) {
 		ip = ap.Addr()
 	}
 	ip = ip.Unmap().WithZone("")
-	if !ip.IsValid() {
+	return ip, ip.IsValid()
+}
+
+// clientKey returns the prefix a remote address is tracked by, or false for
+// an address that is not IP (it is then never banned).
+func clientKey(a net.Addr) (netip.Prefix, bool) {
+	ip, ok := remoteAddrIP(a)
+	if !ok {
 		return netip.Prefix{}, false
 	}
 	bits := 32
@@ -292,14 +303,50 @@ func later(a, b time.Time) time.Time {
 // keys are not counted one by one (clients offer every key they hold), and
 // connections that never try to log in (load balancer health checks, port
 // scans) are not counted. With bans off (s.bans nil) only the log remains.
-func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerConfig, done func(error)) {
+func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerConfig, done func(error), releaseSlot func()) {
 	c := *s.sshCfg // what ssh.NewServerConn does too
 	var (
-		methods        []string // tried, in order, without repeats
-		wrongPasswords int
-		banned         bool
-		user           string // the last user name tried
+		methods []string // tried, in order, without repeats
+		logged  int
+		banned  bool
+		user    string // the last user name tried
+
+		slotMu      sync.Mutex
+		slotClaimed bool
+		slotUser    string
 	)
+	claimSlot := func(name string, perms *ssh.Permissions, err error, delayOnLimit bool) (*ssh.Permissions, error) {
+		if err != nil {
+			return nil, err
+		}
+		slotMu.Lock()
+		if slotClaimed {
+			slotMu.Unlock()
+			return perms, nil
+		}
+		// Acquire the per-user slot after credentials (and public-key signature)
+		// are verified, before SSH reports authentication success.
+		if !s.acquireUserConn(name) {
+			slotMu.Unlock()
+			if delayOnLimit && s.cfg.AuthFailDelay > 0 {
+				time.Sleep(s.cfg.AuthFailDelay)
+			}
+			return nil, fmt.Errorf("connection limit reached for %q: %w", loggedName(name), errConnLimit)
+		}
+		slotClaimed = true
+		slotUser = name
+		slotMu.Unlock()
+		return perms, nil
+	}
+	releaseSlot = func() {
+		slotMu.Lock()
+		claimed, u := slotClaimed, slotUser
+		slotClaimed, slotUser = false, ""
+		slotMu.Unlock()
+		if claimed {
+			s.releaseUserConn(u)
+		}
+	}
 	c.AuthLogCallback = func(m ssh.ConnMetadata, method string, err error) {
 		if method == "none" { // a client asking which methods exist
 			return
@@ -311,25 +358,30 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		}
 		banned = banned || errors.Is(err, errBanned)
 		asksPassword := method == "password" || (method == methodKeyboardInteractive && c.KeyboardInteractiveCallback != nil)
-		if asksPassword && err != nil {
-			wrongPasswords++
-			s.bans.fail(remote)
+		pubkeyPolicyDenied := method == "publickey" && (errors.Is(err, errIPNotAllowed) || errors.Is(err, errConnLimit))
+		if err != nil && (asksPassword || pubkeyPolicyDenied) {
+			logged++
+			if !errors.Is(err, errConnLimit) {
+				s.bans.fail(remote)
+			}
 			audit(&s.metrics, log, evLoginFailed, "user", user, "method", method, "reason", failReason(err))
 		}
 	}
-	password, publicKey, interactive := c.PasswordCallback, c.PublicKeyCallback, c.KeyboardInteractiveCallback
+	password, publicKey, verifiedPublicKey, interactive := c.PasswordCallback, c.PublicKeyCallback, c.VerifiedPublicKeyCallback, c.KeyboardInteractiveCallback
 	c.PasswordCallback = func(m ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
 		if s.bans.banned(remote) {
 			return nil, errBanned
 		}
-		return password(m, pass)
+		perms, err := password(m, pass)
+		return claimSlot(m.User(), perms, err, true)
 	}
 	if interactive != nil {
 		c.KeyboardInteractiveCallback = func(m ssh.ConnMetadata, ask ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
 			if s.bans.banned(remote) {
 				return nil, errBanned
 			}
-			return interactive(m, ask)
+			perms, err := interactive(m, ask)
+			return claimSlot(m.User(), perms, err, true)
 		}
 	}
 	c.PublicKeyCallback = func(m ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
@@ -338,8 +390,18 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		}
 		return publicKey(m, key)
 	}
+	c.VerifiedPublicKeyCallback = func(m ssh.ConnMetadata, key ssh.PublicKey, perms *ssh.Permissions, sigAlgo string) (*ssh.Permissions, error) {
+		if s.bans.banned(remote) {
+			return nil, errBanned
+		}
+		var err error
+		if verifiedPublicKey != nil {
+			perms, err = verifiedPublicKey(m, key, perms, sigAlgo)
+		}
+		return claimSlot(m.User(), perms, err, false)
+	}
 	return &c, func(err error) {
-		if err == nil || len(methods) == 0 || wrongPasswords > 0 {
+		if err == nil || len(methods) == 0 || logged > 0 {
 			return
 		}
 		s.bans.fail(remote)
@@ -351,7 +413,7 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 			reason = "no accepted key"
 		}
 		audit(&s.metrics, log, evLoginFailed, "user", user, "method", strings.Join(methods, ","), "reason", reason)
-	}
+	}, releaseSlot
 }
 
 var errBanned = errors.New("client is banned")
