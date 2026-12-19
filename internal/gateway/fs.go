@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net/http"
 	"os"
 	"path"
 	"strings"
@@ -152,6 +153,9 @@ func (u *userFS) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 			in.ContentType = &t
 		}
 		_, err := up.Upload(uploadCtx, in)
+		if err != nil && noOverwrite && !excl && isPreconditionFailed(err) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		if err != nil && uploadCtx.Err() != nil {
 			var mf manager.MultiUploadFailure
 			if errors.As(err, &mf) && mf.UploadID() != "" {
@@ -276,7 +280,14 @@ func (u *userFS) filecmd(r *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		k := u.dirKey(r.Filepath) // zero-byte "dir/" marker so empty dirs show up
-		_, err := u.client.PutObject(ctx, &s3.PutObjectInput{Bucket: &u.bucket, Key: &k, Body: strings.NewReader("")})
+		in := &s3.PutObjectInput{Bucket: &u.bucket, Key: &k, Body: strings.NewReader("")}
+		if !u.can(permDelete) {
+			in.IfNoneMatch = aws.String("*")
+		}
+		_, err := u.client.PutObject(ctx, in)
+		if err != nil && !u.can(permDelete) && isPreconditionFailed(err) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
 		return mapErr(err)
 	case "Remove":
 		if !u.can(permDelete) {
@@ -390,4 +401,13 @@ func mapErr(err error) error {
 		return os.ErrNotExist
 	}
 	return err
+}
+
+func isPreconditionFailed(err error) bool {
+	var re interface{ HTTPStatusCode() int }
+	if errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed {
+		return true
+	}
+	var api smithy.APIError
+	return errors.As(err, &api) && api.ErrorCode() == "PreconditionFailed"
 }

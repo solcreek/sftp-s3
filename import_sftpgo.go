@@ -324,7 +324,8 @@ func mapSFTPGoPermissions(perms map[string][]string) (mapped []string, warnings 
 	}
 
 	wantRead := have["list"] || have["download"]
-	wantWrite := have["upload"] || have["create_dirs"]
+	wantWrite := have["upload"] || have["create_dirs"] ||
+		have["overwrite"] || have["rename"] || have["rename_files"] || have["rename_dirs"]
 	wantDelete := have["delete"] || have["delete_files"] || have["delete_dirs"] ||
 		have["overwrite"] || have["rename"] || have["rename_files"] || have["rename_dirs"]
 	if wantRead {
@@ -345,8 +346,11 @@ func mapSFTPGoPermissions(perms map[string][]string) (mapped []string, warnings 
 		switch k {
 		case "list", "download", "upload", "create_dirs",
 			"delete", "delete_files", "delete_dirs",
-			"overwrite", "rename", "rename_files", "rename_dirs",
-			"chmod", "chown", "chtimes":
+			"overwrite", "rename", "rename_files", "rename_dirs":
+		case "chmod", "chown", "chtimes":
+			if !wantWrite {
+				hasUnknown = true
+			}
 		default:
 			hasUnknown = true
 		}

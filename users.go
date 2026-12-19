@@ -45,9 +45,29 @@ type jsonUser struct {
 	PublicKeys   []string  `json:"public_keys"`
 	Bucket       string    `json:"bucket"`
 	Prefix       *string   `json:"prefix"`
-	Permissions  *[]string `json:"permissions"`
+	Permissions  jsonPerms `json:"permissions"`
 	// Password is only recognized to refuse it with a useful message.
 	Password string `json:"password"`
+}
+
+type jsonPerms struct {
+	set    bool
+	isNull bool
+	list   []string
+}
+
+func (p *jsonPerms) UnmarshalJSON(data []byte) error {
+	p.set = true
+	if string(bytes.TrimSpace(data)) == "null" {
+		p.isNull = true
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	p.list = list
+	return nil
 }
 
 func parseUsersJSON(data []byte, bucket, prefix string) (map[string]gateway.User, error) {
@@ -98,15 +118,14 @@ func parseUsersJSON(data []byte, bucket, prefix string) (map[string]gateway.User
 		if u.Root = prefix + name + "/"; ju.Prefix != nil {
 			u.Root = *ju.Prefix
 		}
-		if ju.Permissions != nil {
-			perms := *ju.Permissions
-			if perms == nil {
-				perms = []string{}
+		if ju.Permissions.set {
+			if ju.Permissions.isNull {
+				return nil, fmt.Errorf("%s: permissions must not be null (omit the field for full access)", where)
 			}
-			if err := gateway.ValidatePermissions(perms); err != nil {
+			if err := gateway.ValidatePermissions(ju.Permissions.list); err != nil {
 				return nil, fmt.Errorf("%s: %w", where, err)
 			}
-			u.Permissions = perms
+			u.Permissions = ju.Permissions.list
 		}
 		users[name] = u
 	}

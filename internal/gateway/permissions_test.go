@@ -93,6 +93,7 @@ func TestPermissionsMatrix(t *testing.T) {
 			e.put("u/existing.txt", []byte("orig"))
 			e.put("u/delme.txt", []byte("bye"))
 			e.put("u/emptydir/", nil)
+			e.put("u/existingdir/", []byte("keep-marker"))
 			e.put("u/ren.txt", []byte("ren"))
 			e.put("u/pren.txt", []byte("pren"))
 
@@ -195,7 +196,7 @@ func TestPermissionsMatrix(t *testing.T) {
 				}
 			}
 
-			// 7. mkdir (Filecmd Mkdir)
+			// 7. mkdir (Filecmd Mkdir) and no-overwrite of existing dir marker
 			if err := c.Mkdir("/newdir"); !m.wantWrite {
 				assertDenied(t, err, "Mkdir")
 				if _, ok := e.object("u/newdir/"); ok {
@@ -203,6 +204,14 @@ func TestPermissionsMatrix(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatalf("Mkdir allowed failed: %v", err)
+			}
+			if err := c.Mkdir("/existingdir"); !(m.wantWrite && m.wantDel) {
+				assertDenied(t, err, "Mkdir(/existingdir)")
+				if got, ok := e.object("u/existingdir/"); !ok || string(got) != "keep-marker" {
+					t.Fatalf("denied Mkdir(/existingdir) changed marker: (%q, %v)", got, ok)
+				}
+			} else if err != nil {
+				t.Fatalf("Mkdir(/existingdir) allowed failed: %v", err)
 			}
 
 			// 8. setstat (Filecmd Setstat)
@@ -275,11 +284,23 @@ func TestPermissionsMatrix(t *testing.T) {
 			wantDenied(evList, !m.wantRead)
 			wantDenied(evStat, !m.wantRead)
 			wantDenied(evUpload, !m.wantWrite || !(m.wantWrite && m.wantDel))
-			wantDenied(evMkdir, !m.wantWrite)
+			wantDenied(evMkdir, !m.wantWrite || !(m.wantWrite && m.wantDel))
 			wantDenied(evSetstat, !m.wantWrite)
 			wantDenied(evRemove, !m.wantDel)
 			wantDenied(evRmdir, !m.wantDel)
 			wantDenied(evRename, !(m.wantWrite && m.wantDel))
+
+			gotMetrics := scrape(t, e.srv)
+			wantListFailed, wantStatFailed := 0.0, 0.0
+			if !m.wantRead {
+				wantListFailed, wantStatFailed = 1, 2
+			}
+			if got := gotMetrics[series("sftp_s3_operations_total", "op", evList, "result", "failed")]; got != wantListFailed {
+				t.Errorf("metric list failed = %v, want %v", got, wantListFailed)
+			}
+			if got := gotMetrics[series("sftp_s3_operations_total", "op", evStat, "result", "failed")]; got != wantStatFailed {
+				t.Errorf("metric stat failed = %v, want %v", got, wantStatFailed)
+			}
 		})
 	}
 }
@@ -327,7 +348,9 @@ func TestNoOverwriteConcurrentRaceProtectedByIfNoneMatch(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
+	logs := captureJSON(t)
 	e := newEnv(t, func(c *Config) {
+		c.drainGrace = 20 * time.Millisecond
 		c.Client = testS3Client(srv.URL)
 		c.Bucket = testBucket
 		c.Prefix = ""
@@ -335,14 +358,14 @@ func TestNoOverwriteConcurrentRaceProtectedByIfNoneMatch(t *testing.T) {
 	})
 	envRef = e
 
-	c := e.sftp("alice")
+	c, closeSess := openSFTP(t, e, "alice", "alice-pw")
 	f, err := c.Create("/raced.txt")
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	_, _ = f.Write([]byte("loser"))
-	if err := f.Close(); err == nil {
-		t.Fatal("Close succeeded despite concurrent create with If-None-Match: *")
+	if err := f.Close(); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Close = %v, want permission denied on concurrent create with If-None-Match: *", err)
 	}
 	if !sawIfNoneMatch.Load() {
 		t.Fatal("PutObject did not send If-None-Match: *")
@@ -365,6 +388,19 @@ func TestNoOverwriteConcurrentRaceProtectedByIfNoneMatch(t *testing.T) {
 	}
 	if !sawIfNoneMatch.Load() {
 		t.Fatal("clean upload did not send If-None-Match: *")
+	}
+
+	closeSess()
+	evs := stopAndCollect(t, e, logs)
+	var foundDenied bool
+	for _, ev := range evs {
+		if ev["audit"] == evUpload && ev["result"] == "failed" && strings.Contains(fmt.Sprint(ev["error"]), "permission denied") {
+			foundDenied = true
+			break
+		}
+	}
+	if !foundDenied {
+		t.Fatalf("expected failed upload audit event with permission denied, got %v", evs)
 	}
 }
 

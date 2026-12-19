@@ -48,6 +48,15 @@ func TestMapErr(t *testing.T) {
 	}
 }
 
+func TestIsPreconditionFailed(t *testing.T) {
+	if !isPreconditionFailed(fmt.Errorf("op: %w", &smithy.GenericAPIError{Code: "PreconditionFailed"})) {
+		t.Fatal("expected PreconditionFailed API error to match")
+	}
+	if isPreconditionFailed(&smithy.GenericAPIError{Code: "AccessDenied"}) {
+		t.Fatal("did not expect AccessDenied to match")
+	}
+}
+
 func TestKeyStaysUnderRoot(t *testing.T) {
 	u := &userFS{root: "p/alice/"}
 	tests := map[string]string{

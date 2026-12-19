@@ -162,6 +162,8 @@ func TestParseUsersJSONErrors(t *testing.T) {
 		user(`"username": "a", "password_hash": "hunter2"`):                       "not a bcrypt hash",
 		user(`"username": "a", "public_keys": ["ssh-ed25519 AAAAnotbase64"]`):     "public key 1 is unreadable",
 		user(`"username": "a", "permissions": [], ` + h):                          "must not be empty",
+		user(`"username": "a", "permissions": null, ` + h):                        "must not be null",
+		user(`"username": "a", "permissions": "read", ` + h):                      "users file:",
 		user(`"username": "a", "permissions": ["admin"], ` + h):                   "unknown permission",
 		user(`"username": "a", "permissions": ["read", "read"], ` + h):            "duplicate permission",
 		`{"users": [{"username": "a", ` + h + `}, {"username": "a", ` + h + `}]}`: "listed twice",
