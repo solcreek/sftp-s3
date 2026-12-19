@@ -337,8 +337,8 @@ func orDefault(v, def string) string {
 // (SFTP_USERS and SFTP_HOST_KEY may instead be read from a file named by
 // SFTP_USERS_FILE / SFTP_HOST_KEY_FILE, the Docker and Kubernetes secrets
 // convention),
-// S3_PART_SIZE_MB, SFTP_MAX_CONNECTIONS, SFTP_IDLE_TIMEOUT,
-// SFTP_PROXY_PROTOCOL, the login limits (see loadLoginLimits), and the store
+// S3_PART_SIZE_MB, SFTP_MAX_CONNECTIONS, SFTP_MAX_CONNECTIONS_PER_USER,
+// SFTP_IDLE_TIMEOUT, SFTP_PROXY_PROTOCOL, the login limits (see loadLoginLimits), and the store
 // settings S3_ENDPOINT, S3_REGION, S3_PATH_STYLE, S3_CHECKSUM (see internal/s3client).
 // Credentials come from the AWS SDK's default chain (AWS_ACCESS_KEY_ID/...,
 // profiles, IAM roles).
@@ -383,6 +383,13 @@ func loadConfig(ctx context.Context, getenv func(string) string) (gateway.Config
 			return cfg, fmt.Errorf("SFTP_MAX_CONNECTIONS: %q must be an integer from 1 to 10000", v)
 		}
 		cfg.MaxConns = n
+	}
+	if v := getenv("SFTP_MAX_CONNECTIONS_PER_USER"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > 10000 {
+			return cfg, fmt.Errorf("SFTP_MAX_CONNECTIONS_PER_USER: %q must be an integer from 0 (no per-user limit) to 10000", v)
+		}
+		cfg.MaxConnsPerUser = n
 	}
 	if v := getenv("SFTP_IDLE_TIMEOUT"); v != "" {
 		d, err := time.ParseDuration(v)

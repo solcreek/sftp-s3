@@ -80,6 +80,7 @@ type importedUser struct {
 	Bucket       string   `json:"bucket"`
 	Prefix       string   `json:"prefix"`
 	Permissions  []string `json:"permissions,omitempty"`
+	AllowedIPs   []string `json:"allowed_ips,omitempty"`
 }
 
 type importedFile struct {
@@ -242,6 +243,9 @@ func convertSFTPGoUser(su sftpgoUser, warn io.Writer) (importedUser, bool) {
 		return skip("no usable SFTP permissions in SFTPGo")
 	}
 	u.Permissions = mappedPerms
+	if len(su.Filters.AllowedIP) > 0 {
+		u.AllowedIPs = append([]string(nil), su.Filters.AllowedIP...)
+	}
 	if err := checkImported(u); err != nil {
 		return skip(err.Error())
 	}
@@ -256,8 +260,8 @@ func convertSFTPGoUser(su sftpgoUser, warn io.Writer) (importedUser, bool) {
 	if su.QuotaSize != 0 || su.QuotaFiles != 0 || su.UploadXfer != 0 || su.DownloadXfer != 0 || su.TotalXfer != 0 {
 		note("quotas not carried over")
 	}
-	if len(su.Filters.AllowedIP) > 0 || len(su.Filters.DeniedIP) > 0 {
-		note("IP filters not carried over; the user can log in from any address")
+	if len(su.Filters.DeniedIP) > 0 {
+		note("denied IP filters not carried over; sftp-s3 supports allowed_ips only")
 	}
 	for _, w := range permWarnings {
 		note("%s", w)
