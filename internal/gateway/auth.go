@@ -301,11 +301,17 @@ func (a authenticator) checkPassword(c ssh.ConnMetadata, pass []byte, ext map[st
 		bcrypt.CompareHashAndPassword(dummyHash, pass)
 	}
 	if good {
-		if !ipAllowed(u.AllowedIPs, c.RemoteAddr()) {
-			a.pause()
-			return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
+		// Re-read after password/bcrypt work so a SetUsers reload during
+		// verification applies its updated credentials and allowlist.
+		cur, curOK := a.users()[c.User()]
+		if curOK && cur.PasswordHash == u.PasswordHash && cur.Password == u.Password {
+			if !ipAllowed(cur.AllowedIPs, c.RemoteAddr()) {
+				a.pause()
+				return nil, fmt.Errorf("ip rejected for %q: %w", loggedName(c.User()), errIPNotAllowed)
+			}
+			return a.grant(c.User(), cur, ext), nil
 		}
-		return a.grant(c.User(), u, ext), nil
+		ok = curOK
 	}
 	a.pause()
 	reason := errWrongPassword

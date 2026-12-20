@@ -866,3 +866,82 @@ func TestConnLimitClosesConnFreesGlobalSlots(t *testing.T) {
 		t.Fatalf("metric connection limit = %v, want 2", got)
 	}
 }
+
+type addrConnMeta struct {
+	connMeta
+	remote net.Addr
+}
+
+func (m addrConnMeta) RemoteAddr() net.Addr { return m.remote }
+
+func TestCheckPasswordRechecksUserAfterVerify(t *testing.T) {
+	initial := map[string]User{
+		"alice": {
+			Password:   "alice-pw",
+			Bucket:     "b",
+			Root:       "alice/",
+			AllowedIPs: []string{"203.0.113.0/24"},
+		},
+	}
+
+	for name, tc := range map[string]struct {
+		reloaded map[string]User
+		wantErr  error
+	}{
+		"allowlist_tightened": {
+			reloaded: map[string]User{
+				"alice": {
+					Password:   "alice-pw",
+					Bucket:     "b",
+					Root:       "alice/",
+					AllowedIPs: []string{"198.51.100.0/24"},
+				},
+			},
+			wantErr: errIPNotAllowed,
+		},
+		"password_changed": {
+			reloaded: map[string]User{
+				"alice": {
+					Password:   "new-pw",
+					Bucket:     "b",
+					Root:       "alice/",
+					AllowedIPs: []string{"203.0.113.0/24"},
+				},
+			},
+			wantErr: errWrongPassword,
+		},
+		"user_removed": {
+			reloaded: map[string]User{},
+			wantErr:  errUnknownUser,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls, pauses int
+			a := authenticator{
+				users: func() map[string]User {
+					calls++
+					if calls == 1 {
+						return initial
+					}
+					return tc.reloaded
+				},
+				delay:  10 * time.Millisecond,
+				sleep:  func(time.Duration) { pauses++ },
+				locate: func(_ string, u User) (string, string) { return u.Bucket, u.Root },
+			}
+			meta := addrConnMeta{
+				connMeta: connMeta{user: "alice"},
+				remote:   tcp("203.0.113.5:2222"),
+			}
+			if perms, err := a.password(meta, []byte("alice-pw")); perms != nil || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("password() = (%v, %v), want error %v", perms, err, tc.wantErr)
+			}
+			if pauses != 1 {
+				t.Fatalf("pauses = %d, want 1", pauses)
+			}
+			if calls != 2 {
+				t.Fatalf("users() calls = %d, want 2", calls)
+			}
+		})
+	}
+}
