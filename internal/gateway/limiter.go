@@ -303,7 +303,7 @@ func later(a, b time.Time) time.Time {
 // keys are not counted one by one (clients offer every key they hold), and
 // connections that never try to log in (load balancer health checks, port
 // scans) are not counted. With bans off (s.bans nil) only the log remains.
-func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerConfig, done func(error), releaseSlot func()) {
+func (s *Server) watchAuth(remote net.Addr, log *slog.Logger, closeConn func()) (cfg *ssh.ServerConfig, done func(error), releaseSlot func()) {
 	c := *s.sshCfg // what ssh.NewServerConn does too
 	var (
 		methods []string // tried, in order, without repeats
@@ -329,7 +329,11 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 		if !s.acquireUserConn(name) {
 			slotMu.Unlock()
 			if delayOnLimit && s.cfg.AuthFailDelay > 0 {
-				time.Sleep(s.cfg.AuthFailDelay)
+				if s.cfg.sleep != nil {
+					s.cfg.sleep(s.cfg.AuthFailDelay)
+				} else {
+					time.Sleep(s.cfg.AuthFailDelay)
+				}
 			}
 			return nil, fmt.Errorf("connection limit reached for %q: %w", loggedName(name), errConnLimit)
 		}
@@ -365,6 +369,9 @@ func (s *Server) watchAuth(remote net.Addr, log *slog.Logger) (cfg *ssh.ServerCo
 				s.bans.fail(remote)
 			}
 			audit(&s.metrics, log, evLoginFailed, "user", user, "method", method, "reason", failReason(err))
+			if errors.Is(err, errConnLimit) && closeConn != nil {
+				closeConn()
+			}
 		}
 	}
 	password, publicKey, verifiedPublicKey, interactive := c.PasswordCallback, c.PublicKeyCallback, c.VerifiedPublicKeyCallback, c.KeyboardInteractiveCallback

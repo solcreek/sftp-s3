@@ -83,12 +83,13 @@ type Config struct {
 	// Version is reported by the sftp_s3_build_info metric.
 	Version string
 
-	banHosts      int              // cap on clients tracked for bans; 0 means 10000
-	drainGrace    time.Duration    // grace after last transfer completes during shutdown; 0 means 1 s
-	clock         func() time.Time // for tests; nil means time.Now
-	copyThreshold int64            // max bytes for single CopyObject; 0 means 5 GiB
-	copyPartSize  int64            // part size for multipart copy; 0 means max(PartSize, 64 MiB)
-	listPageSize  int32            // MaxKeys per ListObjectsV2 page; 0 means store default (1000)
+	banHosts      int                 // cap on clients tracked for bans; 0 means 10000
+	drainGrace    time.Duration       // grace after last transfer completes during shutdown; 0 means 1 s
+	clock         func() time.Time    // for tests; nil means time.Now
+	sleep         func(time.Duration) // for tests; nil means time.Sleep
+	copyThreshold int64               // max bytes for single CopyObject; 0 means 5 GiB
+	copyPartSize  int64               // part size for multipart copy; 0 means max(PartSize, 64 MiB)
+	listPageSize  int32               // MaxKeys per ListObjectsV2 page; 0 means store default (1000)
 }
 
 // limitWarnEvery throttles the "connection limit reached" log.
@@ -165,7 +166,7 @@ func New(cfg Config) (*Server, error) {
 	if err := s.SetUsers(cfg.Users); err != nil {
 		return nil, err
 	}
-	auth := authenticator{users: s.currentUsers, delay: cfg.AuthFailDelay, locate: s.locate}
+	auth := authenticator{users: s.currentUsers, delay: cfg.AuthFailDelay, sleep: cfg.sleep, locate: s.locate}
 	s.sshCfg = &ssh.ServerConfig{
 		Config: ssh.Config{
 			KeyExchanges: []string{
@@ -354,7 +355,7 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	log := slog.With("session", newSessionID(), "remote", remote)
-	sshCfg, authDone, releaseSlot := s.watchAuth(nc.RemoteAddr(), log)
+	sshCfg, authDone, releaseSlot := s.watchAuth(nc.RemoteAddr(), log, func() { nc.Close() })
 	defer releaseSlot()
 	sc, chans, reqs, err := ssh.NewServerConn(activityConn{Conn: nc, guard: g}, sshCfg)
 	authDone(err)
