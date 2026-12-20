@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -697,10 +698,18 @@ func TestPublicKeyReloadBetweenOfferAndSign(t *testing.T) {
 func TestConnLimitPasswordDelay(t *testing.T) {
 	const delay = 200 * time.Millisecond
 	aliceKey := newKey(t)
+
+	var sleepMu sync.Mutex
+	var sleeps []time.Duration
 	e := newEnv(t, func(c *Config) {
 		c.drainGrace = 20 * time.Millisecond
 		c.AuthFailDelay = delay
 		c.MaxConnsPerUser = 1
+		c.sleep = func(d time.Duration) {
+			sleepMu.Lock()
+			sleeps = append(sleeps, d)
+			sleepMu.Unlock()
+		}
 		c.Users = map[string]User{
 			"alice": {
 				Password: "alice-pw",
@@ -715,16 +724,22 @@ func TestConnLimitPasswordDelay(t *testing.T) {
 	}
 	defer held.Close()
 
-	start := time.Now()
+	takeSleeps := func() []time.Duration {
+		sleepMu.Lock()
+		defer sleepMu.Unlock()
+		out := sleeps
+		sleeps = nil
+		return out
+	}
+
 	if c, err := e.sshDial("alice", "alice-pw"); err == nil {
 		c.Close()
 		t.Fatal("password login exceeded MaxConnsPerUser=1")
 	}
-	if took := time.Since(start); took < delay {
-		t.Fatalf("password connection-limit rejection took %v, want at least %v", took, delay)
+	if got := takeSleeps(); !slices.Equal(got, []time.Duration{delay}) {
+		t.Fatalf("password connection-limit sleeps = %v, want [%v]", got, delay)
 	}
 
-	start = time.Now()
 	if c, err := ssh.Dial("tcp", e.addr, &ssh.ClientConfig{
 		User: "alice",
 		Auth: []ssh.AuthMethod{ssh.KeyboardInteractive(func(_, _ string, _ []string, _ []bool) ([]string, error) {
@@ -736,16 +751,118 @@ func TestConnLimitPasswordDelay(t *testing.T) {
 		c.Close()
 		t.Fatal("keyboard-interactive login exceeded MaxConnsPerUser=1")
 	}
-	if took := time.Since(start); took < delay {
-		t.Fatalf("keyboard-interactive connection-limit rejection took %v, want at least %v", took, delay)
+	if got := takeSleeps(); !slices.Equal(got, []time.Duration{delay}) {
+		t.Fatalf("keyboard-interactive connection-limit sleeps = %v, want [%v]", got, delay)
 	}
 
-	start = time.Now()
 	if c, err := e.sshDialKey("alice", aliceKey); err == nil {
 		c.Close()
 		t.Fatal("publickey login exceeded MaxConnsPerUser=1")
 	}
-	if took := time.Since(start); took >= delay {
-		t.Fatalf("publickey connection-limit rejection took %v, should not incur AuthFailDelay (%v)", took, delay)
+	if got := takeSleeps(); len(got) != 0 {
+		t.Fatalf("publickey connection-limit sleeps = %v, want none", got)
+	}
+}
+
+type keepOpenConn struct {
+	net.Conn
+}
+
+func (keepOpenConn) Close() error { return nil }
+
+func TestConnLimitClosesConnFreesGlobalSlots(t *testing.T) {
+	aliceKey := newKey(t)
+	logs := captureJSON(t)
+	e := newEnv(t, func(c *Config) {
+		c.drainGrace = 20 * time.Millisecond
+		c.MaxConns = 3
+		c.MaxConnsPerUser = 1
+		c.LoginTimeout = 30 * time.Second
+		c.Users = map[string]User{
+			"alice": {
+				Password: "alice-pw",
+				Keys:     []ssh.PublicKey{aliceKey.PublicKey()},
+			},
+			"bob":   {Password: "bob-pw"},
+			"carol": {Password: "carol-pw"},
+		}
+	})
+
+	a1, err := e.sshDial("alice", "alice-pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a1.Close()
+
+	// Wrap client TCP connections so ssh.NewClientConn cannot close the client
+	// socket on auth failure: if the server did not close its end, it would
+	// remain blocked waiting for the next auth attempt and hold s.slots.
+	var clientConns []net.Conn
+	defer func() {
+		for _, raw := range clientConns {
+			raw.Close()
+		}
+	}()
+	for name, auth := range map[string]ssh.AuthMethod{
+		"password":  ssh.Password("alice-pw"),
+		"publickey": ssh.PublicKeys(aliceKey),
+	} {
+		raw, err := net.Dial("tcp", e.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clientConns = append(clientConns, raw)
+		sc, chans, reqs, err := ssh.NewClientConn(keepOpenConn{raw}, e.addr, &ssh.ClientConfig{
+			User:            "alice",
+			Auth:            []ssh.AuthMethod{auth},
+			HostKeyCallback: ssh.FixedHostKey(e.hostPK),
+			Timeout:         5 * time.Second,
+		})
+		if err == nil {
+			ssh.NewClient(sc, chans, reqs).Close()
+			t.Fatalf("%s login exceeded MaxConnsPerUser=1", name)
+		}
+		_ = raw.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := raw.Read(make([]byte, 1)); err == nil {
+			t.Fatalf("%s connection was not closed by server after connection-limit rejection", name)
+		}
+	}
+
+	waitForCondition(t, 2*time.Second, func() bool { return len(e.srv.slots) == 1 })
+
+	b1, err := e.sshDial("bob", "bob-pw")
+	if err != nil {
+		t.Fatalf("bob login blocked by limit-rejected connections: %v", err)
+	}
+	defer b1.Close()
+	c1, err := e.sshDial("carol", "carol-pw")
+	if err != nil {
+		t.Fatalf("carol login blocked by limit-rejected connections: %v", err)
+	}
+	defer c1.Close()
+
+	a1.Close()
+	b1.Close()
+	c1.Close()
+
+	evs := stopAndCollect(t, e, logs)
+	var pwLimit, pkLimit int
+	for _, ev := range evs {
+		if ev["audit"] != evLoginFailed || ev["reason"] != "connection limit" {
+			continue
+		}
+		switch ev["method"] {
+		case "password":
+			pwLimit++
+		case "publickey":
+			pkLimit++
+		}
+	}
+	if pwLimit != 1 || pkLimit != 1 {
+		t.Fatalf("connection limit audit events pw=%d pk=%d, events=%v", pwLimit, pkLimit, evs)
+	}
+	m := scrape(t, e.srv)
+	if got := m[series("sftp_s3_login_failures_total", "reason", "connection limit")]; got != 2 {
+		t.Fatalf("metric connection limit = %v, want 2", got)
 	}
 }

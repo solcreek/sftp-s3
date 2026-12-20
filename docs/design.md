@@ -111,8 +111,10 @@ result of a real failure:
   including in `VerifiedPublicKeyCallback` after public-key signature
   verification, so unsigned key queries never reserve slots — before SSH
   reports authentication success. Concurrent logins on the last slot cannot
-  overshoot the cap, and `connection limit` rejections do not increment
-  `SFTP_BAN_THRESHOLD`.
+  overshoot the cap; `connection limit` rejections delay password logins
+  like wrong passwords, close the connection promptly after logging so
+  rejected clients cannot hold global `SFTP_MAX_CONNECTIONS` slots, and do
+  not increment `SFTP_BAN_THRESHOLD`.
 - Per-user IP allowlists (`allowed_ips`) are checked against the effective
   client IP (carried by PROXY protocol when `SFTP_PROXY_PROTOCOL=on`) only
   after the password matches or the public-key signature is verified in
